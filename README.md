@@ -1,11 +1,11 @@
 # Module 06 – AI Development with .NET
 
-This module teaches production-style AI integration in .NET. You will call hosted and local models from ASP.NET Core, then use Microsoft.Extensions.AI abstractions so the application can switch providers, stream tokens, keep conversation history, call functions, and survive timeouts.
+This module teaches production-style AI integration in .NET. You will call OpenAI, Groq, Azure OpenAI, and local models from ASP.NET Core, then use Microsoft.Extensions.AI abstractions so the application can switch providers, stream tokens, keep conversation history, call functions, and survive timeouts.
 
 ## Learning objectives
 
 - Build a first AI application in .NET.
-- Integrate OpenAI, Azure OpenAI, and Ollama with ASP.NET Core.
+- Integrate OpenAI, Groq, Azure OpenAI, and Ollama with ASP.NET Core.
 - Use `Microsoft.Extensions.AI`, `IChatClient`, and `IEmbeddingGenerator`.
 - Create a provider-independent AI service.
 - Stream responses and keep conversation history.
@@ -22,9 +22,9 @@ This module teaches production-style AI integration in .NET. You will call hoste
 
 - .NET 10 SDK
 - Git
-- OpenAI API key
+- An OpenAI API key or a Groq API key for hosted chat labs
 - Azure OpenAI resource, where the lab requires it
-- Ollama, where the lab requires a local model
+- Ollama, where the lab requires a local model or local embeddings
 
 Store keys in environment variables or user secrets. Do not place real keys in source files.
 
