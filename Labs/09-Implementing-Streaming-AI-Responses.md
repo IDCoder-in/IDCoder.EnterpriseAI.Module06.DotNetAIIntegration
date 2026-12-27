@@ -6,25 +6,38 @@ A full chat reply can take several seconds. **Streaming** sends tokens as they a
 
 `IChatClient.GetStreamingResponseAsync` returns `ChatResponseUpdate` values. ASP.NET Core can write those updates as `text/plain` while the model is still generating.
 
-This lab streams a packing note for `ORD-1001`.
+This lab streams packing notes for `ORD-1001` and `ORD-1002`, then rejects an empty prompt with HTTP 400.
 
 ## 2. Goal
 
 Create a .NET 10 Web API named `StreamingChatApi`.
 
-When the API is running, `POST /api/chat/stream` must return HTTP 200 and a non-empty streamed body.
+When the API is running:
+
+- `POST /api/chat/stream` for `ORD-1001` returns HTTP 200 and a non-empty streamed body
+- `POST /api/chat/stream` for `ORD-1002` returns HTTP 200 and a non-empty streamed body
+- An empty prompt returns HTTP 400
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
 - PowerShell or another terminal
 - `curl.exe` or another HTTP client
 
 ```powershell
 dotnet --version
-$env:GROQ_API_KEY = "<your-groq-key>"
 docker start learnpath-ollama
+docker exec learnpath-ollama ollama pull llama3.2:1b
+$env:GROQ_API_KEY = "<your-groq-key>"
+```
+
+If the Ollama container does not exist yet:
+
+```powershell
+docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
+docker exec learnpath-ollama ollama pull llama3.2:1b
 ```
 
 This lab is self-contained.
@@ -68,6 +81,7 @@ static IChatClient CreateChatClient()
     string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
     if (!string.IsNullOrWhiteSpace(groqKey))
     {
+        Console.WriteLine("Provider: Groq");
         return new ChatClient(
             model: "openai/gpt-oss-20b",
             credential: new ApiKeyCredential(groqKey),
@@ -78,9 +92,11 @@ static IChatClient CreateChatClient()
     string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
     if (!string.IsNullOrWhiteSpace(openAiKey))
     {
+        Console.WriteLine("Provider: OpenAI");
         return new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient();
     }
 
+    Console.WriteLine("Provider: Ollama");
     return new ChatClient(
         model: "llama3.2:1b",
         credential: new ApiKeyCredential("ollama"),
@@ -88,6 +104,8 @@ static IChatClient CreateChatClient()
         .AsIChatClient();
 }
 ```
+
+HTTP is enough for this lab. Do not add HTTPS redirection.
 
 ### Step 3 – Create the request model and controller
 
@@ -115,6 +133,14 @@ public class ChatController(IChatClient chatClient) : ControllerBase
     [HttpPost("stream")]
     public async Task Stream(ChatRequest request, CancellationToken cancellationToken)
     {
+        if (string.IsNullOrWhiteSpace(request.Prompt))
+        {
+            Response.StatusCode = StatusCodes.Status400BadRequest;
+            Response.ContentType = "application/json; charset=utf-8";
+            await Response.WriteAsync("""{"message":"Prompt is required."}""", cancellationToken);
+            return;
+        }
+
         Response.ContentType = "text/plain; charset=utf-8";
         await foreach (ChatResponseUpdate update in chatClient.GetStreamingResponseAsync(
             request.Prompt,
@@ -142,25 +168,34 @@ dotnet build
 dotnet run --urls http://localhost:5308
 ```
 
-Create `chat.json`:
-
-```json
-{
-  "prompt": "Write two short sentences about packing order ORD-1001 for Northwind Retail. The total is 32.08."
-}
-```
+In a second terminal:
 
 ```powershell
-curl.exe -N -X POST http://localhost:5308/api/chat/stream -H "Content-Type: application/json" --data-binary "@chat.json"
+Set-Content -Path stream-ord1001.json -Value '{"prompt":"Write two short sentences about packing order ORD-1001 for Northwind Retail. The total is 32.08. SKU-TEA is 12.50 and SKU-MUG is 7.08."}'
+Set-Content -Path stream-ord1002.json -Value '{"prompt":"Write two short sentences about packing order ORD-1002 for Contoso Cafe."}'
+Set-Content -Path stream-empty.json -Value '{"prompt":"   "}'
+
+curl.exe -N -i -X POST http://localhost:5308/api/chat/stream -H "Content-Type: application/json" --data-binary "@stream-ord1001.json"
+curl.exe -N -i -X POST http://localhost:5308/api/chat/stream -H "Content-Type: application/json" --data-binary "@stream-ord1002.json"
+curl.exe -i -X POST http://localhost:5308/api/chat/stream -H "Content-Type: application/json" --data-binary "@stream-empty.json"
 ```
 
 ## 6. Expected Output
 
-The streamed text varies. The body must be non-empty and should mention the order or packing.
+The streamed text varies. Both successful bodies must be non-empty and should mention the order or packing. The content type for a successful stream is `text/plain`.
+
+The empty prompt must return:
+
+```text
+HTTP/1.1 400 Bad Request
+
+{"message":"Prompt is required."}
+```
 
 ## 7. Verification
 
-1. Confirm the streamed body is not empty.
-2. Confirm the response content type is `text/plain`.
-3. Confirm `GetStreamingResponseAsync` is used.
-4. Send the same prompt twice and confirm both streams complete.
+1. Confirm the `ORD-1001` streamed body is not empty.
+2. Confirm the `ORD-1002` streamed body is not empty.
+3. Confirm the successful response content type is `text/plain`.
+4. Confirm `GetStreamingResponseAsync` is used.
+5. Confirm the empty prompt returns HTTP 400.

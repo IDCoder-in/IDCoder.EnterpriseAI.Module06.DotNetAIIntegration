@@ -4,13 +4,17 @@
 
 Warehouse notes can stay on the local network. Ollama exposes an OpenAI-compatible endpoint at `http://localhost:11434/v1`, so ASP.NET Core can call a local model with the same `ChatClient` and `IChatClient` used for Groq.
 
-This lab hosts the local `llama3.2:1b` model behind `POST /api/chat`. No hosted API key is required.
+This lab hosts the local `llama3.2:1b` model behind `POST /api/chat`. No hosted API key is required. The documented run asks about `ORD-1001` and `ORD-1002`, then rejects an empty prompt.
 
 ## 2. Goal
 
 Create a .NET 10 Web API named `OllamaChatApi`.
 
-When Ollama is running and the API is started, `POST /api/chat` must return HTTP 200, provider `Ollama`, and a non-empty reply.
+When Ollama is running and the API is started:
+
+- `POST /api/chat` for `ORD-1001` returns HTTP 200, provider `Ollama`, and a non-empty reply
+- `POST /api/chat` for `ORD-1002` returns HTTP 200 and a non-empty reply
+- An empty prompt returns HTTP 400
 
 ## 3. Prerequisites
 
@@ -30,6 +34,7 @@ If the container does not exist yet:
 
 ```powershell
 docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
+docker exec learnpath-ollama ollama pull llama3.2:1b
 ```
 
 This lab is self-contained.
@@ -86,13 +91,14 @@ ChatClient ollama = new(
     credential: new ApiKeyCredential("ollama"),
     options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") });
 builder.Services.AddSingleton(ollama.AsIChatClient());
+Console.WriteLine("Provider: Ollama");
 
 var app = builder.Build();
 app.MapControllers();
 app.Run();
 ```
 
-Ollama accepts any non-empty key on the local OpenAI-compatible endpoint. The value `ollama` is a placeholder, not a secret.
+Ollama accepts any non-empty key on the local OpenAI-compatible endpoint. The value `ollama` is a placeholder, not a secret. HTTP is enough for this lab. Do not add HTTPS redirection.
 
 ### Step 4 – Create ChatController
 
@@ -135,21 +141,27 @@ dotnet build
 dotnet run --urls http://localhost:5303
 ```
 
-Create `chat.json`:
-
-```json
-{
-  "prompt": "Reply with one sentence about order ORD-1001. The total is 32.08."
-}
-```
+In a second terminal:
 
 ```powershell
-curl.exe -i -X POST http://localhost:5303/api/chat -H "Content-Type: application/json" --data-binary "@chat.json"
+Set-Content -Path chat-ord1001.json -Value '{"prompt":"Reply with one sentence about order ORD-1001. The total is 32.08. SKU-TEA is 12.50 and SKU-MUG is 7.08."}'
+Set-Content -Path chat-ord1002.json -Value '{"prompt":"Reply with one sentence about order ORD-1002 for Contoso Cafe."}'
+Set-Content -Path chat-empty.json -Value '{"prompt":" "}'
+
+curl.exe -i -X POST http://localhost:5303/api/chat -H "Content-Type: application/json" --data-binary "@chat-ord1001.json"
+curl.exe -i -X POST http://localhost:5303/api/chat -H "Content-Type: application/json" --data-binary "@chat-ord1002.json"
+curl.exe -i -X POST http://localhost:5303/api/chat -H "Content-Type: application/json" --data-binary "@chat-empty.json"
 ```
 
 ## 6. Expected Output
 
-The reply text varies. The response must look similar to:
+The API console prints:
+
+```text
+Provider: Ollama
+```
+
+The reply text varies. The first two responses must look similar to:
 
 ```text
 HTTP/1.1 200 OK
@@ -157,9 +169,25 @@ HTTP/1.1 200 OK
 {"provider":"Ollama","reply":"ORD-1001 is a Northwind Retail order totaling 32.08."}
 ```
 
+```text
+HTTP/1.1 200 OK
+
+{"provider":"Ollama","reply":"ORD-1002 is a Contoso Cafe order."}
+```
+
+The empty prompt must return:
+
+```text
+HTTP/1.1 400 Bad Request
+
+{"message":"Prompt is required."}
+```
+
 ## 7. Verification
 
-1. Confirm `POST /api/chat` returns 200 and a non-empty reply.
-2. Confirm the provider is `Ollama`.
-3. Stop Ollama and call the endpoint again. The request must fail.
-4. Start Ollama again.
+1. Confirm `POST /api/chat` for `ORD-1001` returns 200 and a non-empty reply.
+2. Confirm `POST /api/chat` for `ORD-1002` returns 200 and a non-empty reply.
+3. Confirm the provider is `Ollama`.
+4. Confirm the empty prompt returns HTTP 400.
+5. Stop Ollama and call the endpoint again. The request must fail.
+6. Start Ollama again.

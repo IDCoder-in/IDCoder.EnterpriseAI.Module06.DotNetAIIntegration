@@ -4,13 +4,13 @@
 
 Hosted models bill by tokens. After a chat call, `ChatResponse.Usage` can report input and output token counts. A simple cost estimate multiplies those counts by a published price per million tokens.
 
-This lab prints token usage for an `ORD-1001` summary and estimates cost with sample Groq and OpenAI rates. The rates are teaching values, not a billing contract.
+This lab prints token usage for a short `ORD-1001` summary and a longer `ORD-1002` packing note, then estimates cost with sample Groq and OpenAI rates. The rates are teaching values, not a billing contract. If a provider omits usage, the counts print as `0` and the reply must still be present. The lab also prints a missing-usage case so you can see that path.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `TokenCostMonitor`.
 
-The application must print:
+The application must print, for two calls with different prompt sizes:
 
 - The provider
 - Input token count
@@ -18,16 +18,27 @@ The application must print:
 - Total token count
 - An estimated cost
 
+It must also print missing usage as `0`.
+
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
 - PowerShell or another terminal
 
 ```powershell
 dotnet --version
-$env:GROQ_API_KEY = "<your-groq-key>"
 docker start learnpath-ollama
+docker exec learnpath-ollama ollama pull llama3.2:1b
+$env:GROQ_API_KEY = "<your-groq-key>"
+```
+
+If the Ollama container does not exist yet:
+
+```powershell
+docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
+docker exec learnpath-ollama ollama pull llama3.2:1b
 ```
 
 This lab is self-contained.
@@ -54,20 +65,37 @@ using OpenAI;
 using OpenAI.Chat;
 
 (string provider, IChatClient client) = CreateChatClient();
-ChatResponse response = await client.GetResponseAsync(
-    "Summarize order ORD-1001 for Northwind Retail. The total is 32.08. Reply in one sentence.");
-
-long inputTokens = response.Usage?.InputTokenCount ?? 0;
-long outputTokens = response.Usage?.OutputTokenCount ?? 0;
-long totalTokens = response.Usage?.TotalTokenCount ?? (inputTokens + outputTokens);
-decimal estimatedCost = EstimateCost(provider, inputTokens, outputTokens);
-
 Console.WriteLine($"Provider: {provider}");
-Console.WriteLine($"Reply: {response.Text}");
-Console.WriteLine($"Input tokens: {inputTokens}");
-Console.WriteLine($"Output tokens: {outputTokens}");
-Console.WriteLine($"Total tokens: {totalTokens}");
-Console.WriteLine($"Estimated cost: {estimatedCost:0.000000}");
+
+await MeasureAsync(client, provider, "short", "Summarize ORD-1001. Total 32.08.");
+await MeasureAsync(
+    client,
+    provider,
+    "long",
+    "Write a packing note for order ORD-1002 for Contoso Cafe. Include SKU-TEA at 12.50 and SKU-MUG at 7.08. Mention that ORD-1001 for Northwind Retail totals 32.08. Keep the note to three sentences.");
+
+PrintUsage("missing", provider, usage: null, reply: "usage omitted");
+
+static async Task MeasureAsync(IChatClient client, string provider, string label, string prompt)
+{
+    ChatResponse response = await client.GetResponseAsync(prompt);
+    PrintUsage(label, provider, response.Usage, response.Text ?? string.Empty);
+}
+
+static void PrintUsage(string label, string provider, UsageDetails? usage, string reply)
+{
+    long inputTokens = usage?.InputTokenCount ?? 0;
+    long outputTokens = usage?.OutputTokenCount ?? 0;
+    long totalTokens = usage?.TotalTokenCount ?? (inputTokens + outputTokens);
+    decimal estimatedCost = EstimateCost(provider, inputTokens, outputTokens);
+
+    Console.WriteLine($"Call: {label}");
+    Console.WriteLine($"Reply: {reply}");
+    Console.WriteLine($"Input tokens: {inputTokens}");
+    Console.WriteLine($"Output tokens: {outputTokens}");
+    Console.WriteLine($"Total tokens: {totalTokens}");
+    Console.WriteLine($"Estimated cost: {estimatedCost:0.000000}");
+}
 
 static (string Provider, IChatClient Client) CreateChatClient()
 {
@@ -122,20 +150,34 @@ dotnet run
 
 ## 6. Expected Output
 
-The token counts vary. The output must look similar to:
+The token counts vary. The longer prompt should usually report a larger input token count than the short prompt when the provider returns usage. The output must look similar to:
 
 ```text
 Provider: Groq
+Call: short
 Reply: Order ORD-1001 for Northwind Retail totals 32.08.
-Input tokens: 42
-Output tokens: 18
-Total tokens: 60
-Estimated cost: 0.000017
+Input tokens: 18
+Output tokens: 16
+Total tokens: 34
+Estimated cost: 0.000012
+Call: long
+Reply: Pack SKU-TEA and SKU-MUG for Contoso Cafe order ORD-1002.
+Input tokens: 72
+Output tokens: 28
+Total tokens: 100
+Estimated cost: 0.000028
+Call: missing
+Reply: usage omitted
+Input tokens: 0
+Output tokens: 0
+Total tokens: 0
+Estimated cost: 0.000000
 ```
 
 ## 7. Verification
 
-1. Confirm the reply is not empty.
-2. Confirm input, output, and total token lines are printed.
-3. Confirm an estimated cost is printed.
-4. If the provider returns usage, confirm total tokens is greater than 0.
+1. Confirm both replies are not empty.
+2. Confirm input, output, and total token lines are printed for the short and long calls.
+3. Confirm an estimated cost is printed for each call.
+4. Confirm the missing-usage case prints `0` for the token counts.
+5. If the provider returns usage, confirm total tokens is greater than 0 for the live calls.

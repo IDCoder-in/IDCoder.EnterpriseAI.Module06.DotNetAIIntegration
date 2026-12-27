@@ -10,31 +10,49 @@ Some Northwind Retail workloads must stay in an Azure subscription. Azure OpenAI
 
 `AzureOpenAIClient` creates a `ChatClient` for that deployment. `AsIChatClient()` then exposes the same `IChatClient` used by Groq and OpenAI labs.
 
-This lab hosts Azure OpenAI behind `POST /api/chat`.
+This LearnPath also keeps a local path so the lab can run on a laptop. When the Azure variables are missing, the API uses Groq, OpenAI, or Ollama and prints `Provider: local-...`. Passing `--require-azure` forces Azure mode and throws if `AZURE_OPENAI_ENDPOINT` is missing.
+
+This lab hosts chat behind `POST /api/chat` and asks two Northwind questions.
 
 ## 2. Goal
 
 Create a .NET 10 Web API named `AzureChatApi`.
 
-When the three Azure variables are set and the API is running, `POST /api/chat` must return HTTP 200 and a non-empty reply.
+When Azure OpenAI is configured, `POST /api/chat` must return HTTP 200, provider `AzureOpenAI`, and a non-empty reply.
 
-When a required variable is missing, the API must fail at startup with an error that names the missing variable.
+When Azure is not configured, the API must use a local fallback, print `Provider: local-...`, and still answer two questions.
+
+When the API is forced into Azure mode with a missing endpoint, it must stop with an error that names `AZURE_OPENAI_ENDPOINT`.
+
+An empty prompt must return HTTP 400.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
-- An Azure OpenAI resource, key, and chat deployment
+- Docker Desktop
+- A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b` for the local path
+- Optional Azure OpenAI resource, key, and chat deployment
 - PowerShell or another terminal
 - `curl.exe` or another HTTP client
 
 ```powershell
 dotnet --version
+docker start learnpath-ollama
+docker exec learnpath-ollama ollama pull llama3.2:1b
+$env:GROQ_API_KEY = "<your-groq-key>"
 $env:AZURE_OPENAI_ENDPOINT = "https://<resource>.openai.azure.com/"
 $env:AZURE_OPENAI_API_KEY = "<your-key>"
 $env:AZURE_OPENAI_DEPLOYMENT = "<deployment-name>"
 ```
 
-Never commit the key. This lab is self-contained apart from the Azure resource.
+If the Ollama container does not exist yet:
+
+```powershell
+docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
+docker exec learnpath-ollama ollama pull llama3.2:1b
+```
+
+Never commit the key. Leave the Azure variables unset to use the local path. This lab is self-contained.
 
 ## 4. Step-by-Step Practice
 
@@ -71,34 +89,88 @@ namespace AzureChatApi.Models;
 public sealed record ChatReply(string Provider, string Reply);
 ```
 
-### Step 3 – Register the Azure chat client
+### Step 3 – Register the chat client
 
 Replace `Program.cs`:
 
 ```csharp
+using System.ClientModel;
 using Azure;
 using Azure.AI.OpenAI;
 using Microsoft.Extensions.AI;
+using OpenAI;
 using OpenAI.Chat;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddControllers();
 
-string endpoint = Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT")
-    ?? throw new InvalidOperationException("AZURE_OPENAI_ENDPOINT is required.");
-string apiKey = Environment.GetEnvironmentVariable("AZURE_OPENAI_API_KEY")
-    ?? throw new InvalidOperationException("AZURE_OPENAI_API_KEY is required.");
-string deployment = Environment.GetEnvironmentVariable("AZURE_OPENAI_DEPLOYMENT")
-    ?? throw new InvalidOperationException("AZURE_OPENAI_DEPLOYMENT is required.");
+string? endpoint = Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT");
+string? apiKey = Environment.GetEnvironmentVariable("AZURE_OPENAI_API_KEY");
+string? deployment = Environment.GetEnvironmentVariable("AZURE_OPENAI_DEPLOYMENT");
+bool azureReady = !string.IsNullOrWhiteSpace(endpoint)
+    && !string.IsNullOrWhiteSpace(apiKey)
+    && !string.IsNullOrWhiteSpace(deployment);
 
-AzureOpenAIClient azureClient = new(new Uri(endpoint), new AzureKeyCredential(apiKey));
-ChatClient chatClient = azureClient.GetChatClient(deployment);
-builder.Services.AddSingleton(chatClient.AsIChatClient());
+if (args.Contains("--require-azure") && string.IsNullOrWhiteSpace(endpoint))
+{
+    throw new InvalidOperationException("AZURE_OPENAI_ENDPOINT is required.");
+}
+
+if (args.Contains("--require-azure") && !azureReady)
+{
+    throw new InvalidOperationException("Azure OpenAI settings are required.");
+}
+
+string provider;
+IChatClient chatClient;
+if (azureReady)
+{
+    AzureOpenAIClient azureClient = new(new Uri(endpoint!), new AzureKeyCredential(apiKey!));
+    chatClient = azureClient.GetChatClient(deployment!).AsIChatClient();
+    provider = "AzureOpenAI";
+}
+else
+{
+    (provider, chatClient) = CreateLocalChatClient();
+}
+
+builder.Services.AddSingleton(chatClient);
+builder.Services.AddSingleton(new ProviderName(provider));
+Console.WriteLine($"Provider: {provider}");
 
 var app = builder.Build();
 app.MapControllers();
 app.Run();
+
+static (string Provider, IChatClient Client) CreateLocalChatClient()
+{
+    string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
+    if (!string.IsNullOrWhiteSpace(groqKey))
+    {
+        ChatClient groq = new(
+            model: "openai/gpt-oss-20b",
+            credential: new ApiKeyCredential(groqKey),
+            options: new OpenAIClientOptions { Endpoint = new Uri("https://api.groq.com/openai/v1") });
+        return ("local-Groq", groq.AsIChatClient());
+    }
+
+    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+    if (!string.IsNullOrWhiteSpace(openAiKey))
+    {
+        return ("local-OpenAI", new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient());
+    }
+
+    ChatClient ollama = new(
+        model: "llama3.2:1b",
+        credential: new ApiKeyCredential("ollama"),
+        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") });
+    return ("local-Ollama", ollama.AsIChatClient());
+}
+
+public sealed record ProviderName(string Value);
 ```
+
+HTTP is enough for this lab. Do not add HTTPS redirection.
 
 ### Step 4 – Create ChatController
 
@@ -113,7 +185,7 @@ namespace AzureChatApi.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
-public class ChatController(IChatClient chatClient) : ControllerBase
+public class ChatController(IChatClient chatClient, ProviderName provider) : ControllerBase
 {
     [HttpPost]
     public async Task<ActionResult<ChatReply>> Post(ChatRequest request, CancellationToken cancellationToken)
@@ -124,7 +196,7 @@ public class ChatController(IChatClient chatClient) : ControllerBase
         }
 
         ChatResponse response = await chatClient.GetResponseAsync(request.Prompt, cancellationToken: cancellationToken);
-        return Ok(new ChatReply("AzureOpenAI", response.Text ?? string.Empty));
+        return Ok(new ChatReply(provider.Value, response.Text ?? string.Empty));
     }
 }
 ```
@@ -137,37 +209,54 @@ dotnet build
 
 ## 5. Execution
 
+Local or Azure path:
+
 ```powershell
 dotnet run --urls http://localhost:5302
 ```
 
-Create `chat.json`:
-
-```json
-{
-  "prompt": "Summarize order ORD-1001 for Northwind Retail. The total is 32.08. Reply in one sentence."
-}
-```
+In a second terminal:
 
 ```powershell
-curl.exe -i -X POST http://localhost:5302/api/chat -H "Content-Type: application/json" --data-binary "@chat.json"
+Set-Content -Path chat-ord1001.json -Value '{"prompt":"Summarize order ORD-1001 for Northwind Retail. The total is 32.08. Reply in one sentence."}'
+Set-Content -Path chat-ord1002.json -Value '{"prompt":"Summarize order ORD-1002 for Contoso Cafe. Reply in one sentence."}'
+Set-Content -Path chat-empty.json -Value '{"prompt":""}'
+
+curl.exe -i -X POST http://localhost:5302/api/chat -H "Content-Type: application/json" --data-binary "@chat-ord1001.json"
+curl.exe -i -X POST http://localhost:5302/api/chat -H "Content-Type: application/json" --data-binary "@chat-ord1002.json"
+curl.exe -i -X POST http://localhost:5302/api/chat -H "Content-Type: application/json" --data-binary "@chat-empty.json"
+```
+
+Azure required-variable corner case. Stop the API first, leave `AZURE_OPENAI_ENDPOINT` unset, then run:
+
+```powershell
+dotnet run --urls http://localhost:5302 -- --require-azure
 ```
 
 ## 6. Expected Output
 
-The reply text varies. The response must look similar to:
+Local path startup:
 
 ```text
-HTTP/1.1 200 OK
-
-{"provider":"AzureOpenAI","reply":"Order ORD-1001 for Northwind Retail totals 32.08."}
+Provider: local-Groq
 ```
 
-If a required Azure variable is missing, startup throws an error that names that variable.
+The provider line is `Provider: local-OpenAI` or `Provider: local-Ollama` when those fallbacks are selected. If Azure is configured, the line is `Provider: AzureOpenAI`.
+
+The reply text varies. The first two responses must return HTTP 200 and a non-empty reply. The empty prompt must return:
+
+```text
+HTTP/1.1 400 Bad Request
+
+{"message":"Prompt is required."}
+```
+
+If you pass `--require-azure` without `AZURE_OPENAI_ENDPOINT`, the application throws `AZURE_OPENAI_ENDPOINT is required.`
 
 ## 7. Verification
 
-1. Confirm startup fails when `AZURE_OPENAI_ENDPOINT` is missing.
-2. Set valid Azure values and confirm `POST /api/chat` returns a non-empty reply.
-3. Confirm the provider is `AzureOpenAI`.
-4. Clear the key from the current terminal after the lab.
+1. Run without Azure variables and confirm the local provider prints `Provider: local-...`.
+2. Confirm both `ORD-1001` and `ORD-1002` return 200 and a non-empty reply.
+3. Confirm the empty prompt returns HTTP 400.
+4. Run `dotnet run --urls http://localhost:5302 -- --require-azure` with `AZURE_OPENAI_ENDPOINT` unset and confirm the named error.
+5. If you have Azure OpenAI, set the three variables and confirm `Provider: AzureOpenAI`.

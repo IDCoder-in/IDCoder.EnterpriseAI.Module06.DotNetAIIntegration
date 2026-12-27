@@ -4,7 +4,7 @@
 
 Northwind Retail may send warehouse questions to Ollama and customer questions to Groq or OpenAI. **Provider switching** chooses the implementation at runtime from configuration or a request value.
 
-This lab reads `AI_PROVIDER` and also accepts `?provider=` on the request. Supported values are `Groq`, `OpenAI`, and `Ollama`.
+This lab reads `AI_PROVIDER` and also accepts `?provider=` on the request. Supported values are `Groq`, `OpenAI`, and `Ollama`. The documented run uses the default provider, then explicit Ollama, then an unknown provider, then an empty prompt.
 
 ## 2. Goal
 
@@ -15,10 +15,13 @@ When the API is running:
 - `GET /api/chat/provider` returns the active provider
 - `POST /api/chat` returns a non-empty reply from that provider
 - `POST /api/chat?provider=Ollama` uses the local model when Ollama is running
+- An unknown provider returns an error
+- An empty prompt returns HTTP 400
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - A Groq API key or an OpenAI API key for hosted providers
 - Ollama with `llama3.2:1b` for the local provider
 - PowerShell or another terminal
@@ -26,12 +29,20 @@ When the API is running:
 
 ```powershell
 dotnet --version
+docker start learnpath-ollama
+docker exec learnpath-ollama ollama pull llama3.2:1b
 $env:GROQ_API_KEY = "<your-groq-key>"
 $env:AI_PROVIDER = "Groq"
-docker start learnpath-ollama
 ```
 
-This lab is self-contained.
+If the Ollama container does not exist yet:
+
+```powershell
+docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
+docker exec learnpath-ollama ollama pull llama3.2:1b
+```
+
+If `GROQ_API_KEY` is unset, leave `AI_PROVIDER` unset so the default can fall through to OpenAI or Ollama. This lab is self-contained.
 
 ## 4. Step-by-Step Practice
 
@@ -136,6 +147,8 @@ app.MapControllers();
 app.Run();
 ```
 
+HTTP is enough for this lab. Do not add HTTPS redirection.
+
 ### Step 4 – Create the controller
 
 Create `Models\ChatRequest.cs`:
@@ -163,16 +176,35 @@ public class ChatController(ChatClientFactory factory) : ControllerBase
     [HttpGet("provider")]
     public IActionResult GetProvider([FromQuery] string? provider)
     {
-        (string selected, _) = factory.Create(provider);
-        return Ok(new { provider = selected });
+        try
+        {
+            (string selected, _) = factory.Create(provider);
+            return Ok(new { provider = selected });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 
     [HttpPost]
     public async Task<IActionResult> Post([FromQuery] string? provider, ChatRequest request, CancellationToken cancellationToken)
     {
-        (string selected, IChatClient client) = factory.Create(provider);
-        ChatResponse response = await client.GetResponseAsync(request.Prompt, cancellationToken: cancellationToken);
-        return Ok(new { provider = selected, reply = response.Text });
+        if (string.IsNullOrWhiteSpace(request.Prompt))
+        {
+            return BadRequest(new { message = "Prompt is required." });
+        }
+
+        try
+        {
+            (string selected, IChatClient client) = factory.Create(provider);
+            ChatResponse response = await client.GetResponseAsync(request.Prompt, cancellationToken: cancellationToken);
+            return Ok(new { provider = selected, reply = response.Text });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 }
 ```
@@ -189,18 +221,18 @@ dotnet build
 dotnet run --urls http://localhost:5312
 ```
 
-Create `chat.json`:
-
-```json
-{
-  "prompt": "Summarize order ORD-1001 for Northwind Retail. The total is 32.08. Reply in one sentence."
-}
-```
+In a second terminal:
 
 ```powershell
+Set-Content -Path chat-ord1001.json -Value '{"prompt":"Summarize order ORD-1001 for Northwind Retail. The total is 32.08. Reply in one sentence."}'
+Set-Content -Path chat-ord1002.json -Value '{"prompt":"Summarize order ORD-1002 for Contoso Cafe. Reply in one sentence."}'
+Set-Content -Path chat-empty.json -Value '{"prompt":""}'
+
 curl.exe -s http://localhost:5312/api/chat/provider
-curl.exe -s -X POST http://localhost:5312/api/chat -H "Content-Type: application/json" --data-binary "@chat.json"
-curl.exe -s -X POST "http://localhost:5312/api/chat?provider=Ollama" -H "Content-Type: application/json" --data-binary "@chat.json"
+curl.exe -s -X POST http://localhost:5312/api/chat -H "Content-Type: application/json" --data-binary "@chat-ord1001.json"
+curl.exe -s -X POST "http://localhost:5312/api/chat?provider=Ollama" -H "Content-Type: application/json" --data-binary "@chat-ord1002.json"
+curl.exe -i -X POST "http://localhost:5312/api/chat?provider=Claude" -H "Content-Type: application/json" --data-binary "@chat-ord1001.json"
+curl.exe -i -X POST http://localhost:5312/api/chat -H "Content-Type: application/json" --data-binary "@chat-empty.json"
 ```
 
 ## 6. Expected Output
@@ -211,11 +243,29 @@ The first GET returns the default provider, such as:
 {"provider":"Groq"}
 ```
 
-Each POST returns that provider name and a non-empty reply.
+The default POST returns that provider name and a non-empty reply about `ORD-1001`.
+
+The Ollama POST returns:
+
+```json
+{"provider":"Ollama","reply":"Order ORD-1002 is a Contoso Cafe restock."}
+```
+
+The unknown provider must return HTTP 400 with a message that names `Claude`.
+
+The empty prompt must return:
+
+```text
+HTTP/1.1 400 Bad Request
+
+{"message":"Prompt is required."}
+```
 
 ## 7. Verification
 
 1. Confirm the default provider matches `AI_PROVIDER` or the available key.
-2. Confirm `?provider=Ollama` returns provider `Ollama` and a non-empty reply.
-3. Confirm an unknown provider returns an error.
-4. Confirm hosted keys are not stored in source files.
+2. Confirm the default POST returns a non-empty reply.
+3. Confirm `?provider=Ollama` returns provider `Ollama` and a non-empty reply.
+4. Confirm an unknown provider returns an error.
+5. Confirm the empty prompt returns HTTP 400.
+6. Confirm hosted keys are not stored in source files.
