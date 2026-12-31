@@ -2,261 +2,377 @@
 
 ## 1. Context
 
-Some Northwind Retail workloads must stay in an Azure subscription. Azure OpenAI hosts a chat deployment behind:
+Module 05, Lab 07 showed *how to reach* Azure OpenAI. This lab is about doing it **the .NET way**: settings from configuration, checks at startup, and dependency injection. Nothing you need from that lab is assumed here.
 
-- `AZURE_OPENAI_ENDPOINT`
-- `AZURE_OPENAI_API_KEY`
-- `AZURE_OPENAI_DEPLOYMENT`
+Azure OpenAI needs an **endpoint** (your resource), a **deployment name** (the name you gave to a deployed model) and a way to **sign in** (a key, or your Microsoft Entra identity).
 
-`AzureOpenAIClient` creates a `ChatClient` for that deployment. `AsIChatClient()` then exposes the same `IChatClient` used by Groq and OpenAI labs.
+> **Concept – configuration layers.** .NET reads settings from several places, one on top of the other. A later layer replaces values from an earlier one:
+>
+> ```text
+> appsettings.json  <  user secrets  <  environment variables  <  command line
+> (defaults)           (your laptop)     (server)                  (one run)
+> ```
+>
+> The same program can therefore run on a laptop, in test and in production without a code change.
 
-This LearnPath also keeps a local path so the lab can run on a laptop. When the Azure variables are missing, the API uses Groq, OpenAI, or Ollama and prints `Provider: local-...`. Passing `--require-azure` forces Azure mode and throws if `AZURE_OPENAI_ENDPOINT` is missing.
-
-This lab hosts chat behind `POST /api/chat` and asks two Northwind questions.
+> **Concept – options pattern.** Instead of reading `config["AzureOpenAI:Endpoint"]` in many places (one typo gives you `null`), you fill **one C# class** with all settings and validate it once.
 
 ## 2. Goal
 
-Create a .NET 10 Web API named `AzureChatApi`.
-
-When Azure OpenAI is configured, `POST /api/chat` must return HTTP 200, provider `AzureOpenAI`, and a non-empty reply.
-
-When Azure is not configured, the API must use a local fallback, print `Provider: local-...`, and still answer two questions.
-
-When the API is forced into Azure mode with a missing endpoint, it must stop with an error that names `AZURE_OPENAI_ENDPOINT`.
-
-An empty prompt must return HTTP 400.
+- Compare hard-coded settings with layered configuration.
+- Validate the settings before the first request.
+- Choose key or keyless sign-in from configuration.
+- Hide Azure behind `IChatClient`, so that the rest of the application does not know about it.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
-- Docker Desktop
-- A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b` for the local path
-- Optional Azure OpenAI resource, key, and chat deployment
 - PowerShell or another terminal
-- `curl.exe` or another HTTP client
+- For the real call in part 4 only: an Azure OpenAI resource with a chat deployment
 
-```powershell
-dotnet --version
-docker start learnpath-ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
-$env:GROQ_API_KEY = "<your-groq-key>"
-$env:AZURE_OPENAI_ENDPOINT = "https://<resource>.openai.azure.com/"
-$env:AZURE_OPENAI_API_KEY = "<your-key>"
-$env:AZURE_OPENAI_DEPLOYMENT = "<deployment-name>"
-```
-
-If the Ollama container does not exist yet:
-
-```powershell
-docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
-```
-
-Never commit the key. Leave the Azure variables unset to use the local path. This lab is self-contained.
+Parts 1–3 run without Azure and always print the same result. This lab stands alone.
 
 ## 4. Step-by-Step Practice
 
-### Step 1 – Create the Web API project
+### Step 1 – Create the project
 
 ```powershell
 mkdir C:\LearnPath\Module06\Lab03
 cd C:\LearnPath\Module06\Lab03
-dotnet new webapi -n AzureChatApi -f net10.0 --use-controllers
-cd AzureChatApi
-Remove-Item .\WeatherForecast.cs
-Remove-Item .\Controllers\WeatherForecastController.cs
-Remove-Item .\AzureChatApi.http
+dotnet new console -n AzureInDotNet -f net10.0
+cd AzureInDotNet
 dotnet add package Azure.AI.OpenAI --version 2.1.0
+dotnet add package Azure.Identity --version 1.13.2
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
+dotnet add package Microsoft.Extensions.Hosting --version 10.0.1
+dotnet add package Microsoft.Extensions.Options.DataAnnotations --version 10.0.1
 ```
 
-### Step 2 – Create the models
-
-Create `Models\ChatRequest.cs`:
+**Replace the entire file:** `Program.cs`
 
 ```csharp
-namespace AzureChatApi.Models;
-
-public sealed record ChatRequest(string Prompt);
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
 ```
 
-Create `Models\ChatReply.cs`:
+Each step below adds one small file (one idea) and one line here, so you can run the ideas one at a time.
+
+### Step 2 – Settings in layers
+
+**Create:** `Layers.cs`
 
 ```csharp
-namespace AzureChatApi.Models;
+using Microsoft.Extensions.Configuration;
 
-public sealed record ChatReply(string Provider, string Reply);
+public static class Layers
+{
+    public static Task RunAsync()
+    {
+        // WITHOUT layers: to use another deployment you must change the code and publish again.
+        const string hardCoded = "support-chat";
+        Console.WriteLine($"Hard-coded          : {hardCoded}");
+
+        // WITH layers. Two in-memory layers stand in for appsettings.json and environment variables.
+        Dictionary<string, string?> appSettings = new()
+        {
+            ["AzureOpenAI:Endpoint"] = "https://dev-ai.openai.azure.com/",
+            ["AzureOpenAI:Deployment"] = "support-chat"
+        };
+        Dictionary<string, string?> production = new() { ["AzureOpenAI:Endpoint"] = "https://prod-ai.openai.azure.com/" };
+
+        IConfiguration laptop = new ConfigurationBuilder().AddInMemoryCollection(appSettings).Build();
+        IConfiguration server = new ConfigurationBuilder().AddInMemoryCollection(appSettings).AddInMemoryCollection(production).Build();
+
+        Console.WriteLine($"Laptop endpoint     : {laptop["AzureOpenAI:Endpoint"]}");
+        Console.WriteLine($"Server endpoint     : {server["AzureOpenAI:Endpoint"]}   <- replaced");
+        Console.WriteLine($"Server deployment   : {server["AzureOpenAI:Deployment"]}   <- kept from the first layer");
+        Console.WriteLine($"Typo in the name    : '{server["AzureOpenAI:Deploymnet"]}'   <- no error, just empty");
+        return Task.CompletedTask;
+    }
+}
 ```
 
-### Step 3 – Register the chat client
+Add this line at the end of `Program.cs`, then run it:
 
-Replace `Program.cs`:
+```csharp
+if (only is "all" or "1") await Layers.RunAsync();
+```
+
+```powershell
+dotnet run -- 1
+```
+
+Output:
+
+```text
+Hard-coded          : support-chat
+Laptop endpoint     : https://dev-ai.openai.azure.com/
+Server endpoint     : https://prod-ai.openai.azure.com/   <- replaced
+Server deployment   : support-chat   <- kept from the first layer
+Typo in the name    : ''   <- no error, just empty
+```
+
+**Read the output.** The server layer replaced only the value it contains. The last line shows the weakness of reading settings by name: a typo is silent. The next step fixes that.
+
+As an environment variable, `AzureOpenAI:Endpoint` is written with **two underscores**: `AzureOpenAI__Endpoint`.
+
+### Step 3 – Validate at startup
+
+**Create:** `AzureOptions.cs`
+
+```csharp
+using System.ComponentModel.DataAnnotations;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+
+public sealed class AzureOptions
+{
+    [Required, Url] public string Endpoint { get; set; } = "";
+    [Required] public string Deployment { get; set; } = "";
+    public string? ApiKey { get; set; }                   // empty = keyless sign-in
+}
+
+public static class Validation
+{
+    public static AzureOptions Load(IConfiguration config)
+    {
+        ServiceCollection services = new();
+        services.AddOptions<AzureOptions>()
+            .Bind(config.GetSection("AzureOpenAI"))       // fill the class
+            .ValidateDataAnnotations();                   // check the attributes
+        return services.BuildServiceProvider().GetRequiredService<IOptions<AzureOptions>>().Value;
+    }
+
+    public static Task RunAsync()
+    {
+        (string Label, string? Endpoint, string? Deployment)[] cases =
+        [
+            ("correct", "https://dev-ai.openai.azure.com/", "support-chat"),
+            ("deployment missing", "https://dev-ai.openai.azure.com/", null),
+            ("both wrong", "dev-ai", null)
+        ];
+        foreach (var (label, endpoint, deployment) in cases)
+        {
+            IConfiguration config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["AzureOpenAI:Endpoint"] = endpoint, ["AzureOpenAI:Deployment"] = deployment
+            }).Build();
+            try
+            {
+                Console.WriteLine($"[{label}] ready: {Load(config).Deployment}");
+            }
+            catch (OptionsValidationException ex)
+            {
+                Console.WriteLine($"[{label}] cannot start:");
+                foreach (string failure in ex.Failures) Console.WriteLine("   - " + failure);
+            }
+        }
+        return Task.CompletedTask;
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "2") await Validation.RunAsync();
+```
+
+```powershell
+dotnet run -- 2
+```
+
+Output:
+
+```text
+[correct] ready: support-chat
+[deployment missing] cannot start:
+   - DataAnnotation validation failed for 'AzureOptions' members: 'Deployment' with the error: 'The Deployment field is required.'.
+[both wrong] cannot start:
+   - DataAnnotation validation failed for 'AzureOptions' members: 'Endpoint' with the error: 'The Endpoint field is not a valid fully-qualified http, https, or ftp URL.'.
+   - DataAnnotation validation failed for 'AzureOptions' members: 'Deployment' with the error: 'The Deployment field is required.'.
+```
+
+**With or without validation?** Without it, the application starts normally and the *first customer* sees an error. With it, the application refuses to start and names every wrong setting. In a web application, add `.ValidateOnStart()` so that the check runs at startup and not at first use.
+
+### Step 4 – Key or keyless
+
+> **Concept.** With **keyless** sign-in there is no secret in your configuration. `DefaultAzureCredential` tries several identities: on your laptop your `az login`, on Azure the app's *managed identity*. The account needs the role **Cognitive Services OpenAI User**.
+
+**Create:** `AzureClientFactory.cs`
 
 ```csharp
 using System.ClientModel;
-using Azure;
 using Azure.AI.OpenAI;
+using Azure.Identity;
 using Microsoft.Extensions.AI;
-using OpenAI;
-using OpenAI.Chat;
 
-var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddControllers();
-
-string? endpoint = Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT");
-string? apiKey = Environment.GetEnvironmentVariable("AZURE_OPENAI_API_KEY");
-string? deployment = Environment.GetEnvironmentVariable("AZURE_OPENAI_DEPLOYMENT");
-bool azureReady = !string.IsNullOrWhiteSpace(endpoint)
-    && !string.IsNullOrWhiteSpace(apiKey)
-    && !string.IsNullOrWhiteSpace(deployment);
-
-if (args.Contains("--require-azure") && string.IsNullOrWhiteSpace(endpoint))
+public static class AzureClientFactory
 {
-    throw new InvalidOperationException("AZURE_OPENAI_ENDPOINT is required.");
-}
+    public static string SignInMethod(AzureOptions o) => string.IsNullOrWhiteSpace(o.ApiKey) ? "keyless" : "API key";
 
-if (args.Contains("--require-azure") && !azureReady)
-{
-    throw new InvalidOperationException("Azure OpenAI settings are required.");
-}
-
-string provider;
-IChatClient chatClient;
-if (azureReady)
-{
-    AzureOpenAIClient azureClient = new(new Uri(endpoint!), new AzureKeyCredential(apiKey!));
-    chatClient = azureClient.GetChatClient(deployment!).AsIChatClient();
-    provider = "AzureOpenAI";
-}
-else
-{
-    (provider, chatClient) = CreateLocalChatClient();
-}
-
-builder.Services.AddSingleton(chatClient);
-builder.Services.AddSingleton(new ProviderName(provider));
-Console.WriteLine($"Provider: {provider}");
-
-var app = builder.Build();
-app.MapControllers();
-app.Run();
-
-static (string Provider, IChatClient Client) CreateLocalChatClient()
-{
-    string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
-    if (!string.IsNullOrWhiteSpace(groqKey))
+    public static IChatClient Create(AzureOptions o)
     {
-        ChatClient groq = new(
-            model: "openai/gpt-oss-20b",
-            credential: new ApiKeyCredential(groqKey),
-            options: new OpenAIClientOptions { Endpoint = new Uri("https://api.groq.com/openai/v1") });
-        return ("local-Groq", groq.AsIChatClient());
+        Uri endpoint = new(o.Endpoint);
+        AzureOpenAIClient azure = string.IsNullOrWhiteSpace(o.ApiKey)
+            ? new(endpoint, new DefaultAzureCredential())
+            : new(endpoint, new ApiKeyCredential(o.ApiKey));
+        return azure.GetChatClient(o.Deployment).AsIChatClient();
     }
 
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
+    public static Task RunAsync()
     {
-        return ("local-OpenAI", new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient());
+        foreach (string? key in new[] { "secret-key", null })
+        {
+            AzureOptions options = new() { Endpoint = "https://dev-ai.openai.azure.com/", Deployment = "support-chat", ApiKey = key };
+            IChatClient client = Create(options);          // creating a client does not call Azure yet
+            ChatClientMetadata? info = client.GetService<ChatClientMetadata>();
+            Console.WriteLine($"{SignInMethod(options),-8} -> {info?.ProviderUri} model: {info?.DefaultModelId}");
+        }
+        return Task.CompletedTask;
     }
-
-    ChatClient ollama = new(
-        model: "llama3.2:1b",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") });
-    return ("local-Ollama", ollama.AsIChatClient());
 }
-
-public sealed record ProviderName(string Value);
 ```
 
-HTTP is enough for this lab. Do not add HTTPS redirection.
-
-### Step 4 – Create ChatController
-
-Create `Controllers\ChatController.cs`:
+Add this line at the end of `Program.cs`, then run it:
 
 ```csharp
-using AzureChatApi.Models;
-using Microsoft.AspNetCore.Mvc;
+if (only is "all" or "3") await AzureClientFactory.RunAsync();
+```
+
+```powershell
+dotnet run -- 3
+```
+
+Output:
+
+```text
+API key  -> https://dev-ai.openai.azure.com/ model: support-chat
+keyless  -> https://dev-ai.openai.azure.com/ model: support-chat
+```
+
+Both variants return the same type, `IChatClient`. The class that uses it cannot see how you signed in.
+
+### Step 5 – Use it with dependency injection
+
+> **Concept – dependency injection (DI).** A class does not create the things it needs. It asks for them in its constructor, and one central place decides what it gets.
+
+**Create:** `WithInjection.cs`
+
+```csharp
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 
-namespace AzureChatApi.Controllers;
-
-[ApiController]
-[Route("api/[controller]")]
-public class ChatController(IChatClient chatClient, ProviderName provider) : ControllerBase
+// Business code: no Azure, no key, no endpoint.
+public sealed class TeaAdvisor(IChatClient chat)
 {
-    [HttpPost]
-    public async Task<ActionResult<ChatReply>> Post(ChatRequest request, CancellationToken cancellationToken)
+    public async Task<string> AdviseAsync(string wish) =>
+        (await chat.GetResponseAsync($"Suggest one tea for this wish. Reply with the name only. Wish: {wish}")).Text.Trim();
+}
+
+public static class WithInjection
+{
+    public static async Task RunAsync()
     {
-        if (string.IsNullOrWhiteSpace(request.Prompt))
+        IConfiguration config = new ConfigurationBuilder().AddEnvironmentVariables().Build();
+        if (string.IsNullOrWhiteSpace(config["AzureOpenAI:Endpoint"]))
         {
-            return BadRequest(new { message = "Prompt is required." });
+            Console.WriteLine("Skipped: set AzureOpenAI__Endpoint and AzureOpenAI__Deployment to call Azure.");
+            return;
         }
 
-        ChatResponse response = await chatClient.GetResponseAsync(request.Prompt, cancellationToken: cancellationToken);
-        return Ok(new ChatReply(provider.Value, response.Text ?? string.Empty));
+        ServiceCollection services = new();
+        services.AddChatClient(AzureClientFactory.Create(Validation.Load(config)));   // the only line that knows Azure
+        services.AddSingleton<TeaAdvisor>();
+        TeaAdvisor advisor = services.BuildServiceProvider().GetRequiredService<TeaAdvisor>();
+
+        foreach (string wish in new[] { "something calming before sleep", "something strong in the morning" })
+            Console.WriteLine($"{wish} -> {await advisor.AdviseAsync(wish)}");
     }
 }
 ```
 
-### Step 5 – Build
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "4") await WithInjection.RunAsync();
+```
 
 ```powershell
-dotnet build
+dotnet run -- 4
 ```
+
+Output **without** Azure settings:
+
+```text
+Skipped: set AzureOpenAI__Endpoint and AzureOpenAI__Deployment to call Azure.
+```
+
+With an Azure OpenAI resource, set your values and run part 4 again. You should see one tea for each wish.
+
+```powershell
+$env:AzureOpenAI__Endpoint = "https://<resource>.openai.azure.com/"
+$env:AzureOpenAI__Deployment = "<deployment-name>"
+$env:AzureOpenAI__ApiKey = "<your-key>"      # leave this out for keyless, and run: az login
+dotnet run -- 4
+```
+
+This lab was tested without an Azure subscription, so check this last call on your own resource.
 
 ## 5. Execution
 
-Local or Azure path:
+Run every part in order:
 
 ```powershell
-dotnet run --urls http://localhost:5302
+dotnet run
 ```
 
-In a second terminal:
+Or run one part, for example part 2:
 
 ```powershell
-Set-Content -Path chat-ord1001.json -Value '{"prompt":"Summarize order ORD-1001 for Northwind Retail. The total is 32.08. Reply in one sentence."}'
-Set-Content -Path chat-ord1002.json -Value '{"prompt":"Summarize order ORD-1002 for Contoso Cafe. Reply in one sentence."}'
-Set-Content -Path chat-empty.json -Value '{"prompt":""}'
-
-curl.exe -i -X POST http://localhost:5302/api/chat -H "Content-Type: application/json" --data-binary "@chat-ord1001.json"
-curl.exe -i -X POST http://localhost:5302/api/chat -H "Content-Type: application/json" --data-binary "@chat-ord1002.json"
-curl.exe -i -X POST http://localhost:5302/api/chat -H "Content-Type: application/json" --data-binary "@chat-empty.json"
+dotnet run -- 2
 ```
 
-Azure required-variable corner case. Stop the API first, leave `AZURE_OPENAI_ENDPOINT` unset, then run:
+Your finished `Program.cs`:
 
-```powershell
-dotnet run --urls http://localhost:5302 -- --require-azure
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+
+if (only is "all" or "1") await Layers.RunAsync();
+if (only is "all" or "2") await Validation.RunAsync();
+if (only is "all" or "3") await AzureClientFactory.RunAsync();
+if (only is "all" or "4") await WithInjection.RunAsync();
 ```
 
 ## 6. Expected Output
 
-Local path startup:
-
-```text
-Provider: local-Groq
-```
-
-The provider line is `Provider: local-OpenAI` or `Provider: local-Ollama` when those fallbacks are selected. If Azure is configured, the line is `Provider: AzureOpenAI`.
-
-The reply text varies. The first two responses must return HTTP 200 and a non-empty reply. The empty prompt must return:
-
-```text
-HTTP/1.1 400 Bad Request
-
-{"message":"Prompt is required."}
-```
-
-If you pass `--require-azure` without `AZURE_OPENAI_ENDPOINT`, the application throws `AZURE_OPENAI_ENDPOINT is required.`
+| | Without the pattern | With the pattern |
+|---|---|---|
+| Another environment | Change the code | Change a setting |
+| Missing setting | Error for the first customer | Clear message at startup |
+| Secret | In the source code | Outside the code, or no secret at all |
+| Business class | Knows Azure | Knows only `IChatClient` |
 
 ## 7. Verification
 
-1. Run without Azure variables and confirm the local provider prints `Provider: local-...`.
-2. Confirm both `ORD-1001` and `ORD-1002` return 200 and a non-empty reply.
-3. Confirm the empty prompt returns HTTP 400.
-4. Run `dotnet run --urls http://localhost:5302 -- --require-azure` with `AZURE_OPENAI_ENDPOINT` unset and confirm the named error.
-5. If you have Azure OpenAI, set the three variables and confirm `Provider: AzureOpenAI`.
+1. Part 1: the server replaced the endpoint and kept the deployment.
+2. Part 2: "both wrong" lists two problems at once.
+3. Part 3: two sign-in methods, one return type.
+4. **Try it.** Add `[Range(1, 100)] public int MaxQuestions { get; set; } = 10;` to `AzureOptions`, and test the value 500.
+5. **Think.** What must you change in `TeaAdvisor` to use Ollama instead of Azure? (Nothing.)
+
+**Key takeaways**
+
+- Settings live in configuration, are validated once, and never contain secrets in source control.
+- Prefer keyless sign-in on Azure.
+- Keep Azure in one place, and give the rest of the application an `IChatClient`.
+
+Next: [Lab 04 – Integrating Local LLMs Using Ollama](04-Integrating-Local-LLMs-Using-Ollama.md)

@@ -2,275 +2,404 @@
 
 ## 1. Context
 
-Controllers should not know how a model is created. A **provider-independent AI service** accepts business input, calls `IChatClient`, and returns a business result.
+`IChatClient` hides *which provider* you use. But if every page of your application writes its own prompt, you still have AI details everywhere. A **provider-independent AI service** goes one step further and hides *that there is a prompt at all*.
 
-This lab adds `IOrderAssistant` so packing advice can be returned for live SQL Server orders. `ORD-1001` is Northwind Retail with total `32.08`. `ORD-1002` is Contoso Cafe. Unknown order `ORD-9999` returns 404. The controller never mentions Groq, OpenAI, or Ollama.
+> **Concept – a restaurant menu.** A guest orders "tomato soup". They do not write a recipe, and they do not choose the stove. `ITextSummarizer.SummarizeAsync(text)` is the dish on the menu. The prompt is the recipe, and the provider is the stove. Both can change in the kitchen, and the guest does not notice.
+
+```text
+Page / controller ─▶ ITextSummarizer ─▶ prompt + checks ─▶ IChatClient ─▶ provider
+   knows only this ───┘                  hidden from here on
+```
 
 ## 2. Goal
 
-Create a .NET 10 Web API named `OrderAssistantApi`.
-
-When the API is running:
-
-- `GET /api/orders/ORD-1001/advice` returns HTTP 200, total `32.08`, and non-empty advice
-- `GET /api/orders/ORD-1002/advice` returns HTTP 200 and non-empty advice
-- `GET /api/orders/ORD-9999/advice` returns HTTP 404
+- See the problems of AI code spread over an application.
+- Create a small service with a business name.
+- Replace the implementation without changing the caller.
+- Hide provider errors behind one clear error.
 
 ## 3. Prerequisites
 
-- .NET 10 SDK
-- Docker Desktop
-- A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
+- .NET 10 SDK (`dotnet --version` prints `10.0.x`)
 - PowerShell or another terminal
-- `curl.exe` or another HTTP client
+- **One** AI provider: local Ollama (free, used for the outputs in this lab), a Groq API key, or an OpenAI API key
+
+Local setup with Docker Desktop. The `docker run` line is needed only the first time:
 
 ```powershell
-dotnet --version
-docker start learnpath-sql
-docker start learnpath-ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
-$env:GROQ_API_KEY = "<your-groq-key>"
-```
-
-If a container does not exist yet:
-
-```powershell
-docker run -d --name learnpath-sql -e "ACCEPT_EULA=Y" -e "MSSQL_SA_PASSWORD=LearnPath!2026" -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
 docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
+docker start learnpath-ollama
+docker exec learnpath-ollama ollama pull qwen2.5:3b
 ```
 
-Wait until SQL Server accepts connections. This lab is self-contained.
+To use a hosted provider instead, set its key in the terminal. Never write a key in a source file.
+
+```powershell
+$env:GROQ_API_KEY = "<your-groq-key>"
+# or
+$env:OPENAI_API_KEY = "<your-openai-key>"
+```
+
+This lab stands alone. You do not need code from any other lab.
 
 ## 4. Step-by-Step Practice
 
-### Step 1 – Create the Web API project
+### Step 1 – Create the project
 
 ```powershell
 mkdir C:\LearnPath\Module06\Lab08
 cd C:\LearnPath\Module06\Lab08
-dotnet new webapi -n OrderAssistantApi -f net10.0 --use-controllers
-cd OrderAssistantApi
-Remove-Item .\WeatherForecast.cs
-Remove-Item .\Controllers\WeatherForecastController.cs
-Remove-Item .\OrderAssistantApi.http
+dotnet new console -n IndependentService -f net10.0
+cd IndependentService
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
-dotnet add package Microsoft.Data.SqlClient --version 6.1.8
+dotnet add package Microsoft.Extensions.DependencyInjection --version 10.0.1
 ```
 
-### Step 2 – Create the order store and assistant service
-
-Create `Services\OrderStore.cs`:
+**Replace the entire file:** `Program.cs`
 
 ```csharp
-using Microsoft.Data.SqlClient;
-
-namespace OrderAssistantApi.Services;
-
-public sealed record OrderFact(string OrderId, string CustomerName, decimal Total);
-
-public sealed class OrderStore
-{
-    private const string Master = "Server=localhost,1433;Database=master;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-    private const string Database = "Server=localhost,1433;Database=NorthwindDotNet0608;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-
-    public async Task SeedAsync()
-    {
-        await using (SqlConnection connection = new(Master))
-        {
-            await connection.OpenAsync();
-            await using SqlCommand createDb = new("IF DB_ID('NorthwindDotNet0608') IS NULL CREATE DATABASE [NorthwindDotNet0608];", connection);
-            await createDb.ExecuteNonQueryAsync();
-        }
-
-        await using SqlConnection db = new(Database);
-        await db.OpenAsync();
-        await using SqlCommand seed = new("""
-            IF OBJECT_ID('dbo.Orders') IS NULL
-            CREATE TABLE dbo.Orders (OrderId nvarchar(20) PRIMARY KEY, CustomerName nvarchar(80) NOT NULL, Total decimal(10,2) NOT NULL);
-            MERGE dbo.Orders AS target
-            USING (VALUES
-                ('ORD-1001', 'Northwind Retail', 32.08),
-                ('ORD-1002', 'Contoso Cafe', 19.58)) AS source(OrderId, CustomerName, Total)
-            ON target.OrderId = source.OrderId
-            WHEN MATCHED THEN UPDATE SET CustomerName = source.CustomerName, Total = source.Total
-            WHEN NOT MATCHED THEN INSERT (OrderId, CustomerName, Total) VALUES (source.OrderId, source.CustomerName, source.Total);
-            """, db);
-        await seed.ExecuteNonQueryAsync();
-    }
-
-    public async Task<OrderFact?> FindAsync(string orderId)
-    {
-        await using SqlConnection db = new(Database);
-        await db.OpenAsync();
-        await using SqlCommand command = new("SELECT OrderId, CustomerName, Total FROM dbo.Orders WHERE OrderId = @orderId", db);
-        command.Parameters.AddWithValue("@orderId", orderId);
-        await using SqlDataReader reader = await command.ExecuteReaderAsync();
-        if (!await reader.ReadAsync())
-        {
-            return null;
-        }
-
-        return new OrderFact(reader.GetString(0), reader.GetString(1), reader.GetDecimal(2));
-    }
-}
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
 ```
 
-Create `Services\IOrderAssistant.cs`:
+Each step below adds one small file (one idea) and one line here, so you can run the ideas one at a time.
 
-```csharp
-namespace OrderAssistantApi.Services;
-
-public interface IOrderAssistant
-{
-    Task<string> GetAdviceAsync(string orderId, string customerName, decimal total, CancellationToken cancellationToken);
-}
-```
-
-Create `Services\OrderAssistant.cs`:
-
-```csharp
-using Microsoft.Extensions.AI;
-
-namespace OrderAssistantApi.Services;
-
-public sealed class OrderAssistant(IChatClient chatClient) : IOrderAssistant
-{
-    public async Task<string> GetAdviceAsync(string orderId, string customerName, decimal total, CancellationToken cancellationToken)
-    {
-        ChatResponse response = await chatClient.GetResponseAsync(
-            $"Give one packing sentence for order {orderId} for {customerName} with total {total:0.00}. SKU-TEA is 12.50 and SKU-MUG is 7.08.",
-            cancellationToken: cancellationToken);
-        return response.Text ?? string.Empty;
-    }
-}
-```
-
-### Step 3 – Register services
-
-Replace `Program.cs`:
+**Create:** `Ai.cs`
 
 ```csharp
 using System.ClientModel;
 using Microsoft.Extensions.AI;
 using OpenAI;
-using OpenAI.Chat;
-using OrderAssistantApi.Services;
 
-var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddControllers();
-builder.Services.AddSingleton<OrderStore>();
-builder.Services.AddSingleton<IChatClient>(_ => CreateChatClient());
-builder.Services.AddSingleton<IOrderAssistant, OrderAssistant>();
-
-var app = builder.Build();
-await app.Services.GetRequiredService<OrderStore>().SeedAsync();
-app.MapControllers();
-app.Run();
-
-static IChatClient CreateChatClient()
+public static class Ai
 {
-    string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
-    if (!string.IsNullOrWhiteSpace(groqKey))
+    public static string Provider { get; private set; } = "";
+    public static IChatClient Chat { get; } = CreateChatClient();
+
+    // Sends one prompt (plus an optional system message) and returns the reply text.
+    public static async Task<string> AskAsync(
+        string prompt, string? system = null, float temperature = 0f, int maxTokens = 200)
     {
-        Console.WriteLine("Provider: Groq");
-        return new ChatClient(
-            model: "openai/gpt-oss-20b",
-            credential: new ApiKeyCredential(groqKey),
-            options: new OpenAIClientOptions { Endpoint = new Uri("https://api.groq.com/openai/v1") })
-            .AsIChatClient();
+        List<ChatMessage> messages = [];
+        if (system is not null) messages.Add(new ChatMessage(ChatRole.System, system));
+        messages.Add(new ChatMessage(ChatRole.User, prompt));
+
+        ChatResponse response = await Chat.GetResponseAsync(messages, Options(temperature, maxTokens));
+        return response.Text.Trim();
     }
 
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
+    // The Groq model "thinks" before it answers, and thinking uses output tokens too.
+    public static ChatOptions Options(float temperature = 0f, int maxTokens = 200) => new()
     {
-        Console.WriteLine("Provider: OpenAI");
-        return new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient();
+        Temperature = temperature,
+        MaxOutputTokens = Provider == "Groq" ? maxTokens + 1000 : maxTokens
+    };
+
+    private static IChatClient CreateChatClient()
+    {
+        string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
+        if (!string.IsNullOrWhiteSpace(groqKey))
+            return Connect("Groq", "openai/gpt-oss-20b", groqKey, "https://api.groq.com/openai/v1");
+
+        string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        if (!string.IsNullOrWhiteSpace(openAiKey))
+            return Connect("OpenAI", "gpt-4.1-mini", openAiKey, "https://api.openai.com/v1");
+
+        string localModel = Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "qwen2.5:3b";
+        return Connect("Ollama", localModel, "ollama", "http://localhost:11434/v1");
     }
 
-    Console.WriteLine("Provider: Ollama");
-    return new ChatClient(
-        model: "llama3.2:1b",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIChatClient();
+    private static IChatClient Connect(string provider, string model, string key, string endpoint)
+    {
+        Provider = provider;
+        OpenAIClientOptions options = new()
+        {
+            Endpoint = new Uri(endpoint),
+            NetworkTimeout = TimeSpan.FromMinutes(3)
+        };
+        return new OpenAIClient(new ApiKeyCredential(key), options).GetChatClient(model).AsIChatClient();
+    }
 }
 ```
 
-HTTP is enough for this lab. Do not add HTTPS redirection.
+`Ai.cs` is plumbing, not the lesson. It picks a provider (Groq, then OpenAI, then local Ollama) and gives you `Ai.AskAsync(prompt)`, which sends one prompt and returns the text. Temperature is `0` by default, so that two runs differ because of **your change**, not because of chance.
 
-### Step 4 – Create OrdersController
+### Step 2 – Without a service
 
-Create `Controllers\OrdersController.cs`:
+**Create:** `WithoutService.cs`
 
 ```csharp
-using Microsoft.AspNetCore.Mvc;
-using OrderAssistantApi.Services;
-
-namespace OrderAssistantApi.Controllers;
-
-[ApiController]
-[Route("api/[controller]")]
-public class OrdersController(IOrderAssistant assistant, OrderStore orders) : ControllerBase
+public static class WithoutService
 {
-    [HttpGet("{orderId}/advice")]
-    public async Task<IActionResult> GetAdvice(string orderId, CancellationToken cancellationToken)
-    {
-        OrderFact? order = await orders.FindAsync(orderId);
-        if (order is null)
-        {
-            return NotFound(new { message = $"Order {orderId} was not found." });
-        }
+    public const string Note = "The customer called at 9. Two of the three mugs were broken on arrival. " +
+        "She has photos. She does not want her money back, she wants two new mugs before Friday because of a party.";
 
-        string advice = await assistant.GetAdviceAsync(order.OrderId, order.CustomerName, order.Total, cancellationToken);
-        return Ok(new { orderId = order.OrderId, customerName = order.CustomerName, total = order.Total, advice });
+    // Two pages of the application, written by two developers.
+    private static async Task<string> TicketPageAsync(string text) => await Ai.AskAsync("summarise: " + text);
+    private static async Task<string> EmailPageAsync(string text) => await Ai.AskAsync("Please give me a short summary.\n" + text);
+
+    public static async Task RunAsync()
+    {
+        Console.WriteLine($"Ticket page: {await TicketPageAsync(Note)}\n");
+        Console.WriteLine($"Email page : {await EmailPageAsync(Note)}");
     }
 }
 ```
 
-### Step 5 – Build
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "1") await WithoutService.RunAsync();
+```
 
 ```powershell
-dotnet build
+dotnet run -- 1
 ```
+
+Output:
+
+```text
+Ticket page: A customer called at 9 AM and reported that two out of three mugs were broken upon arrival. She has photos to support her claim. She does not want her money refunded; instead, she requests two new mugs to be delivered by Friday, as she needs them for a party.
+
+Email page : The customer called at 9 AM and reported that two out of the three mugs she received were broken upon arrival. She has photos to support her claim. She does not want a refund but requests two new mugs to be sent to her before Friday, as she needs them for a party.
+```
+
+It works, but the "same" feature has two prompts and gives two different texts. Neither is really short, because nobody defined what "short" means. To improve the prompt you must find every copy. Neither page can be tested without a model.
+
+### Step 3 – A service with a business name
+
+> **Concept.** Name the interface after **what the business wants**, not after the technique. The parameters and the result are plain C# types. There is no `ChatResponse` and no `temperature` in it.
+
+**Create:** `Summarizer.cs`
+
+```csharp
+using Microsoft.Extensions.AI;
+
+public interface ITextSummarizer
+{
+    Task<string> SummarizeAsync(string text, int maxWords, CancellationToken cancellationToken = default);
+}
+
+public sealed class SummaryUnavailableException(string message, Exception? inner = null) : Exception(message, inner);
+
+public sealed class AiSummarizer(IChatClient chat) : ITextSummarizer
+{
+    public async Task<string> SummarizeAsync(string text, int maxWords, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        if (text.Split(' ').Length <= maxWords) return text;       // already short: no model call needed
+        try
+        {
+            ChatResponse r = await chat.GetResponseAsync(
+                $"Summarize the text in one sentence of at most {maxWords} words. Use only facts from the text.\n\nText: {text}",
+                Ai.Options(maxTokens: 100), cancellationToken);
+            return r.Text.Trim();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new SummaryUnavailableException("The summary is not available at the moment.", ex);
+        }
+    }
+}
+
+public static class WithService
+{
+    public static async Task RunAsync()
+    {
+        ITextSummarizer summarizer = new AiSummarizer(Ai.Chat);
+        Console.WriteLine("15 words   : " + await summarizer.SummarizeAsync(WithoutService.Note, 15));
+        Console.WriteLine("8 words    : " + await summarizer.SummarizeAsync(WithoutService.Note, 8));
+        Console.WriteLine("short text : " + await summarizer.SummarizeAsync("Two mugs were broken.", 15));
+        Console.WriteLine("empty text : '" + await summarizer.SummarizeAsync("", 15) + "'");
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "2") await WithService.RunAsync();
+```
+
+```powershell
+dotnet run -- 2
+```
+
+Output:
+
+```text
+15 words   : Customer wants two new mugs by Friday due to broken items and a party, but only wants refund for one.
+8 words    : Customer wants new mugs by Friday due to broken items and party.
+short text : Two mugs were broken.
+empty text : ''
+```
+
+**What changed?** The caller writes `SummarizeAsync(text, 15)`. The prompt exists once, and simple cases do not cost a model call.
+
+Now read the two summaries critically. Count the words: a model treats a word limit as a goal, not as a law. In our run the first summary also says that she "only wants refund for one". That is **wrong**, because the note says that she does *not* want her money back. The small model invented it, although the prompt says "use only facts". So a summary that matters needs a check (Module 07, Labs 06 and 10). With the service, you can add this check in **one** place.
+
+### Step 4 – Replace the implementation
+
+> **Concept.** The caller depends on the interface. **Dependency injection** decides which class is behind it.
+
+**Create:** `Replace.cs`
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+
+// No AI: the first words of the text. Free, instant and always the same.
+public sealed class FirstWordsSummarizer : ITextSummarizer
+{
+    public Task<string> SummarizeAsync(string text, int maxWords, CancellationToken cancellationToken = default) =>
+        Task.FromResult(string.Join(' ', text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Take(maxWords)) + " ...");
+}
+
+// The caller. It never changes in this step.
+public sealed class TicketPage(ITextSummarizer summarizer)
+{
+    public async Task<string> ShowAsync(string text) => $"Ticket: {await summarizer.SummarizeAsync(text, 12)}";
+}
+
+public static class Replace
+{
+    public static async Task RunAsync()
+    {
+        foreach (bool useAi in new[] { true, false })
+        {
+            ServiceCollection services = new();
+            services.AddSingleton<TicketPage>();
+            if (useAi) services.AddSingleton<ITextSummarizer>(new AiSummarizer(Ai.Chat));
+            else services.AddSingleton<ITextSummarizer, FirstWordsSummarizer>();
+
+            TicketPage page = services.BuildServiceProvider().GetRequiredService<TicketPage>();
+            Console.WriteLine($"{(useAi ? "AI     " : "no AI  ")} {await page.ShowAsync(WithoutService.Note)}");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "3") await Replace.RunAsync();
+```
+
+```powershell
+dotnet run -- 3
+```
+
+Output:
+
+```text
+AI      Ticket: Customer wants two new mugs by Friday due to broken items and party.
+no AI   Ticket: The customer called at 9. Two of the three mugs were broken ...
+```
+
+`TicketPage` is the same class in both runs. The version without AI misses the wish for new mugs, but it is useful for tests, and as an emergency replacement when the model is not available.
+
+### Step 5 – Hide provider errors
+
+> **Concept – leaky abstraction.** If the caller must catch `ClientResultException` from the OpenAI library, it depends on OpenAI again. The service translates each technical error into **one** business error.
+
+**Create:** `HideErrors.cs`
+
+```csharp
+using System.ClientModel;
+using Microsoft.Extensions.AI;
+using OpenAI;
+
+public static class HideErrors
+{
+    public static async Task RunAsync()
+    {
+        IChatClient broken = new OpenAIClient(new ApiKeyCredential("x"), new OpenAIClientOptions { Endpoint = new Uri("http://localhost:9/v1") })
+            .GetChatClient("x").AsIChatClient();
+
+        try { await broken.GetResponseAsync("Hi"); }
+        catch (Exception ex) { Console.WriteLine($"WITHOUT the service: {ex.GetType().Name}"); }
+
+        try { await new AiSummarizer(broken).SummarizeAsync(WithoutService.Note, 10); }
+        catch (SummaryUnavailableException ex)
+        {
+            Console.WriteLine($"WITH the service   : {ex.Message}");
+            Console.WriteLine($"  for the log      : {ex.InnerException!.GetType().Name}");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "4") await HideErrors.RunAsync();
+```
+
+```powershell
+dotnet run -- 4
+```
+
+Output:
+
+```text
+WITHOUT the service: AggregateException
+WITH the service   : The summary is not available at the moment.
+  for the log      : AggregateException
+```
+
+The page can show the message directly. The original error is still available for the log as `InnerException`.
 
 ## 5. Execution
 
-```powershell
-dotnet run --urls http://localhost:5307
-```
+Run every part in order:
 
 ```powershell
-curl.exe -i http://localhost:5307/api/orders/ORD-1001/advice
-curl.exe -i http://localhost:5307/api/orders/ORD-1002/advice
-curl.exe -i http://localhost:5307/api/orders/ORD-9999/advice
+dotnet run
+```
+
+Or run one part, for example part 2:
+
+```powershell
+dotnet run -- 2
+```
+
+Your finished `Program.cs`:
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+
+if (only is "all" or "1") await WithoutService.RunAsync();
+if (only is "all" or "2") await WithService.RunAsync();
+if (only is "all" or "3") await Replace.RunAsync();
+if (only is "all" or "4") await HideErrors.RunAsync();
 ```
 
 ## 6. Expected Output
 
-The advice text varies. The first response must look similar to:
-
-```text
-HTTP/1.1 200 OK
-
-{"orderId":"ORD-1001","customerName":"Northwind Retail","total":32.08,"advice":"Pack the tea and mug together for ORD-1001."}
-```
-
-The second response must return HTTP 200 with `orderId` `ORD-1002`.
-
-The unknown order must return:
-
-```text
-HTTP/1.1 404 Not Found
-
-{"message":"Order ORD-9999 was not found."}
-```
+| | AI code in each page | Service |
+|---|---|---|
+| Prompt | Many copies | One place |
+| New provider | Change each page | Change the registration |
+| Test | Needs a model | Use a simple replacement |
+| Error | Library-specific | One business error |
 
 ## 7. Verification
 
-1. Confirm the `ORD-1001` advice response returns 200, total `32.08`, and non-empty advice.
-2. Confirm the `ORD-1002` advice response returns 200 and non-empty advice.
-3. Confirm `OrdersController` depends on `IOrderAssistant`.
-4. Confirm `OrderAssistant` depends on `IChatClient`.
-5. Confirm `GET /api/orders/ORD-9999/advice` returns 404.
+1. Part 2: the short and the empty text come back without a model call.
+2. Part 3: two results, one `TicketPage` class.
+3. Part 4: the caller sees no OpenAI type.
+4. **Try it.** Write `ITranslator` with an AI version and a small dictionary version ("tea" → "té").
+5. **Think.** Should `SummarizeAsync` have a parameter `temperature`? (No. It is a recipe detail. The caller should not know that a model exists.)
+
+**Key takeaways**
+
+- Give AI features business names and plain C# types.
+- Keep prompt, checks and error handling in the service.
+- One interface allows an AI version, a simple version and a test version.
+
+Next: [Lab 09 – Implementing Streaming AI Responses](09-Implementing-Streaming-AI-Responses.md)

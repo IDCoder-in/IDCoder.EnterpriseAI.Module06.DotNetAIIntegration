@@ -2,200 +2,409 @@
 
 ## 1. Context
 
-A full chat reply can take several seconds. **Streaming** sends tokens as they are generated so a user sees the first words quickly.
+A model writes one token after the other. You can wait until everything is finished, or show each piece as soon as it exists. The second way is called **streaming**.
 
-`IChatClient.GetStreamingResponseAsync` returns `ChatResponseUpdate` values. ASP.NET Core can write those updates as `text/plain` while the model is still generating.
+> **Concept – watching a letter being typed.** Without streaming, you wait outside the door until the letter is complete. With streaming, you look over the writer's shoulder. The letter is not finished earlier, but you can **start reading** much earlier.
 
-This lab streams packing notes for `ORD-1001` and `ORD-1002`, then rejects an empty prompt with HTTP 400.
+Two times matter:
+
+- **Time to first token**: until the user sees something. Streaming makes this shorter.
+- **Total time**: until the answer is complete. Streaming does **not** change this.
+
+| Use streaming | Do not use streaming |
+|---|---|
+| A person reads the text live | A program needs the complete result (JSON) |
+| Long answers | Very short answers, for example a label |
+| The user may want to stop early | The text must be checked before anybody sees it |
 
 ## 2. Goal
 
-Create a .NET 10 Web API named `StreamingChatApi`.
-
-When the API is running:
-
-- `POST /api/chat/stream` for `ORD-1001` returns HTTP 200 and a non-empty streamed body
-- `POST /api/chat/stream` for `ORD-1002` returns HTTP 200 and a non-empty streamed body
-- An empty prompt returns HTTP 400
+- Measure the difference between both ways.
+- Stop an answer in the middle.
+- Rebuild the complete text and read the usage after streaming.
+- Handle a connection that breaks in the middle.
 
 ## 3. Prerequisites
 
-- .NET 10 SDK
-- Docker Desktop
-- A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
+- .NET 10 SDK (`dotnet --version` prints `10.0.x`)
 - PowerShell or another terminal
-- `curl.exe` or another HTTP client
+- **One** AI provider: local Ollama (free, used for the outputs in this lab), a Groq API key, or an OpenAI API key
 
-```powershell
-dotnet --version
-docker start learnpath-ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
-$env:GROQ_API_KEY = "<your-groq-key>"
-```
-
-If the Ollama container does not exist yet:
+Local setup with Docker Desktop. The `docker run` line is needed only the first time:
 
 ```powershell
 docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
+docker start learnpath-ollama
+docker exec learnpath-ollama ollama pull qwen2.5:3b
 ```
 
-This lab is self-contained.
+To use a hosted provider instead, set its key in the terminal. Never write a key in a source file.
+
+```powershell
+$env:GROQ_API_KEY = "<your-groq-key>"
+# or
+$env:OPENAI_API_KEY = "<your-openai-key>"
+```
+
+This lab stands alone. You do not need code from any other lab.
 
 ## 4. Step-by-Step Practice
 
-### Step 1 – Create the Web API project
+### Step 1 – Create the project
 
 ```powershell
 mkdir C:\LearnPath\Module06\Lab09
 cd C:\LearnPath\Module06\Lab09
-dotnet new webapi -n StreamingChatApi -f net10.0 --use-controllers
-cd StreamingChatApi
-Remove-Item .\WeatherForecast.cs
-Remove-Item .\Controllers\WeatherForecastController.cs
-Remove-Item .\StreamingChatApi.http
+dotnet new console -n StreamingLab -f net10.0
+cd StreamingLab
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
 ```
 
-### Step 2 – Register IChatClient
+**Replace the entire file:** `Program.cs`
 
-Replace `Program.cs`:
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+```
+
+Each step below adds one small file (one idea) and one line here, so you can run the ideas one at a time.
+
+**Create:** `Ai.cs`
 
 ```csharp
 using System.ClientModel;
 using Microsoft.Extensions.AI;
 using OpenAI;
-using OpenAI.Chat;
 
-var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddControllers();
-builder.Services.AddSingleton<IChatClient>(_ => CreateChatClient());
-
-var app = builder.Build();
-app.MapControllers();
-app.Run();
-
-static IChatClient CreateChatClient()
+public static class Ai
 {
-    string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
-    if (!string.IsNullOrWhiteSpace(groqKey))
+    public static string Provider { get; private set; } = "";
+    public static IChatClient Chat { get; } = CreateChatClient();
+
+    // Sends one prompt (plus an optional system message) and returns the reply text.
+    public static async Task<string> AskAsync(
+        string prompt, string? system = null, float temperature = 0f, int maxTokens = 200)
     {
-        Console.WriteLine("Provider: Groq");
-        return new ChatClient(
-            model: "openai/gpt-oss-20b",
-            credential: new ApiKeyCredential(groqKey),
-            options: new OpenAIClientOptions { Endpoint = new Uri("https://api.groq.com/openai/v1") })
-            .AsIChatClient();
+        List<ChatMessage> messages = [];
+        if (system is not null) messages.Add(new ChatMessage(ChatRole.System, system));
+        messages.Add(new ChatMessage(ChatRole.User, prompt));
+
+        ChatResponse response = await Chat.GetResponseAsync(messages, Options(temperature, maxTokens));
+        return response.Text.Trim();
     }
 
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
+    // The Groq model "thinks" before it answers, and thinking uses output tokens too.
+    public static ChatOptions Options(float temperature = 0f, int maxTokens = 200) => new()
     {
-        Console.WriteLine("Provider: OpenAI");
-        return new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient();
+        Temperature = temperature,
+        MaxOutputTokens = Provider == "Groq" ? maxTokens + 1000 : maxTokens
+    };
+
+    private static IChatClient CreateChatClient()
+    {
+        string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
+        if (!string.IsNullOrWhiteSpace(groqKey))
+            return Connect("Groq", "openai/gpt-oss-20b", groqKey, "https://api.groq.com/openai/v1");
+
+        string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        if (!string.IsNullOrWhiteSpace(openAiKey))
+            return Connect("OpenAI", "gpt-4.1-mini", openAiKey, "https://api.openai.com/v1");
+
+        string localModel = Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "qwen2.5:3b";
+        return Connect("Ollama", localModel, "ollama", "http://localhost:11434/v1");
     }
 
-    Console.WriteLine("Provider: Ollama");
-    return new ChatClient(
-        model: "llama3.2:1b",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIChatClient();
+    private static IChatClient Connect(string provider, string model, string key, string endpoint)
+    {
+        Provider = provider;
+        OpenAIClientOptions options = new()
+        {
+            Endpoint = new Uri(endpoint),
+            NetworkTimeout = TimeSpan.FromMinutes(3)
+        };
+        return new OpenAIClient(new ApiKeyCredential(key), options).GetChatClient(model).AsIChatClient();
+    }
 }
 ```
 
-HTTP is enough for this lab. Do not add HTTPS redirection.
+`Ai.cs` is plumbing, not the lesson. It picks a provider (Groq, then OpenAI, then local Ollama) and gives you `Ai.AskAsync(prompt)`, which sends one prompt and returns the text. Temperature is `0` by default, so that two runs differ because of **your change**, not because of chance.
 
-### Step 3 – Create the request model and controller
+### Step 2 – Without and with streaming
 
-Create `Models\ChatRequest.cs`:
+> **Concept – `await foreach`.** `GetStreamingResponseAsync` returns an `IAsyncEnumerable`: a list whose items arrive over time. `await foreach` runs once for each item as it arrives.
 
-```csharp
-namespace StreamingChatApi.Models;
-
-public sealed record ChatRequest(string Prompt);
-```
-
-Create `Controllers\ChatController.cs`:
+**Create:** `Compare.cs`
 
 ```csharp
-using Microsoft.AspNetCore.Mvc;
+using System.Diagnostics;
 using Microsoft.Extensions.AI;
-using StreamingChatApi.Models;
 
-namespace StreamingChatApi.Controllers;
-
-[ApiController]
-[Route("api/[controller]")]
-public class ChatController(IChatClient chatClient) : ControllerBase
+public static class Compare
 {
-    [HttpPost("stream")]
-    public async Task Stream(ChatRequest request, CancellationToken cancellationToken)
+    public static async Task RunAsync()
     {
-        if (string.IsNullOrWhiteSpace(request.Prompt))
-        {
-            Response.StatusCode = StatusCodes.Status400BadRequest;
-            Response.ContentType = "application/json; charset=utf-8";
-            await Response.WriteAsync("""{"message":"Prompt is required."}""", cancellationToken);
-            return;
-        }
+        await Ai.AskAsync("Hi", maxTokens: 1);                       // warm up the model
+        const string prompt = "Explain in three sentences how black tea is made.";
 
-        Response.ContentType = "text/plain; charset=utf-8";
-        await foreach (ChatResponseUpdate update in chatClient.GetStreamingResponseAsync(
-            request.Prompt,
-            cancellationToken: cancellationToken))
+        Stopwatch watch = Stopwatch.StartNew();
+        ChatResponse full = await Ai.Chat.GetResponseAsync(prompt, Ai.Options());
+        Console.WriteLine($"WITHOUT: first text after {watch.Elapsed.TotalSeconds:0.0} s, complete after {watch.Elapsed.TotalSeconds:0.0} s\n");
+
+        watch.Restart();
+        double? first = null;
+        int pieces = 0;
+        await foreach (ChatResponseUpdate update in Ai.Chat.GetStreamingResponseAsync(prompt, Ai.Options()))
         {
-            if (!string.IsNullOrEmpty(update.Text))
-            {
-                await Response.WriteAsync(update.Text, cancellationToken);
-                await Response.Body.FlushAsync(cancellationToken);
-            }
+            if (string.IsNullOrEmpty(update.Text)) continue;         // some updates carry no text
+            first ??= watch.Elapsed.TotalSeconds;
+            pieces++;
+            Console.Write(update.Text);                              // show it immediately
         }
+        Console.WriteLine($"\n\nWITH   : first text after {first:0.0} s, complete after {watch.Elapsed.TotalSeconds:0.0} s, {pieces} pieces");
     }
 }
 ```
 
-### Step 4 – Build
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "1") await Compare.RunAsync();
+```
 
 ```powershell
-dotnet build
+dotnet run -- 1
 ```
+
+Output:
+
+```text
+WITHOUT: first text after 15.1 s, complete after 15.1 s
+
+Black tea, also known as red tea, is made by withering tea leaves, which then undergo a process of oxidation, or fermentation, to develop its characteristic dark color and rich flavor. After the initial withering, the leaves are rolled to break their cell walls, allowing for the oxidation process to occur more easily. This oxidation process is controlled to achieve the desired level of fermentation, which can range from light to very dark, depending on the type of black tea. Once the desired level of fermentation is achieved, the tea is dried to stop the oxidation process and preserve the tea leaves for future use.
+
+WITH   : first text after 0.2 s, complete after 16.1 s, 121 pieces
+```
+
+Run it yourself to see the text grow, because a printed page cannot show that. Compare the two "first text" times. The "complete" times are similar.
+
+### Step 3 – Stop in the middle
+
+> **Concept.** A `CancellationToken` is a "stop" signal. When you cancel, the connection closes and the model stops working, so you do not pay for the rest. A web page does this when the user clicks *Stop* or closes the tab.
+
+**Create:** `StopEarly.cs`
+
+```csharp
+using System.Text;
+using Microsoft.Extensions.AI;
+
+public static class StopEarly
+{
+    public static async Task RunAsync()
+    {
+        using CancellationTokenSource stop = new();
+        StringBuilder text = new();
+        try
+        {
+            await foreach (ChatResponseUpdate update in Ai.Chat.GetStreamingResponseAsync(
+                "Count from 1 to 100, separated by commas.", Ai.Options(maxTokens: 400), stop.Token))
+            {
+                text.Append(update.Text);
+                if (text.ToString().Contains("12")) stop.Cancel();   // plays the role of the Stop button
+            }
+            Console.WriteLine("Finished normally");
+        }
+        catch (OperationCanceledException)
+        {
+            Console.WriteLine("Stopped by the user");
+        }
+        Console.WriteLine($"Text so far: {text}");
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "2") await StopEarly.RunAsync();
+```
+
+```powershell
+dotnet run -- 2
+```
+
+Output:
+
+```text
+Stopped by the user
+Text so far: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+```
+
+The text that arrived before the stop is still available. Decide what your application does with it: show it, or mark it as incomplete.
+
+### Step 4 – The complete response at the end
+
+> **Concept.** You often need both: live text for the user, and the complete answer for the chat history or the cost report. Collect the updates and convert them with `ToChatResponse()`.
+
+**Create:** `Collect.cs`
+
+```csharp
+using Microsoft.Extensions.AI;
+
+public static class Collect
+{
+    public static async Task RunAsync()
+    {
+        List<ChatResponseUpdate> updates = [];
+        await foreach (ChatResponseUpdate update in Ai.Chat.GetStreamingResponseAsync("Name three teas in one short sentence.", Ai.Options()))
+            updates.Add(update);
+
+        Console.WriteLine($"First pieces : {string.Join("|", updates.Where(u => u.Text.Length > 0).Take(6).Select(u => u.Text))}");
+        ChatResponse complete = updates.ToChatResponse();
+        Console.WriteLine($"Complete     : {complete.Text.Trim()}");
+        Console.WriteLine($"Finish reason: {complete.FinishReason}");
+        Console.WriteLine($"Output tokens: {complete.Usage?.OutputTokenCount?.ToString() ?? "not reported by this provider"}");
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "3") await Collect.RunAsync();
+```
+
+```powershell
+dotnet run -- 3
+```
+
+Output:
+
+```text
+First pieces : Green| tea|,| black| tea|,
+Complete     : Green tea, black tea, and jasmine tea are three popular teas.
+Finish reason: stop
+Output tokens: 15
+```
+
+### Step 5 – When the connection breaks
+
+> **Concept.** Without streaming, a failure means that you have nothing. With streaming, it can happen **after** the user has read half of the answer. You cannot take that text back, so tell the user.
+
+This part uses a small fake client that always breaks after three pieces.
+
+**Create:** `Broken.cs`
+
+```csharp
+using System.Runtime.CompilerServices;
+using Microsoft.Extensions.AI;
+
+public sealed class BreakingClient(IChatClient inner) : DelegatingChatClient(inner)
+{
+    public override async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages,
+        ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        foreach (string piece in new[] { "Black tea ", "is made ", "by " })
+        {
+            await Task.Delay(50, cancellationToken);
+            yield return new ChatResponseUpdate(ChatRole.Assistant, piece);
+        }
+        throw new HttpRequestException("connection lost");
+    }
+}
+
+public static class Broken
+{
+    public static async Task RunAsync()
+    {
+        IChatClient client = new BreakingClient(Ai.Chat);
+        bool started = false;
+        try
+        {
+            await foreach (ChatResponseUpdate update in client.GetStreamingResponseAsync("How is black tea made?"))
+            {
+                started = true;
+                Console.Write(update.Text);
+            }
+        }
+        catch (HttpRequestException)
+        {
+            Console.WriteLine(started
+                ? "\n[The answer was interrupted. Please ask again.]"
+                : "[The assistant is not available.]");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "4") await Broken.RunAsync();
+```
+
+```powershell
+dotnet run -- 4
+```
+
+Output:
+
+```text
+Black tea is made by 
+[The answer was interrupted. Please ask again.]
+```
+
+Do not simply retry after text was shown. The second answer can be worded differently, and the user would see two half answers.
 
 ## 5. Execution
 
+Run every part in order:
+
 ```powershell
-dotnet run --urls http://localhost:5308
+dotnet run
 ```
 
-In a second terminal:
+Or run one part, for example part 2:
 
 ```powershell
-Set-Content -Path stream-ord1001.json -Value '{"prompt":"Write two short sentences about packing order ORD-1001 for Northwind Retail. The total is 32.08. SKU-TEA is 12.50 and SKU-MUG is 7.08."}'
-Set-Content -Path stream-ord1002.json -Value '{"prompt":"Write two short sentences about packing order ORD-1002 for Contoso Cafe."}'
-Set-Content -Path stream-empty.json -Value '{"prompt":"   "}'
+dotnet run -- 2
+```
 
-curl.exe -N -i -X POST http://localhost:5308/api/chat/stream -H "Content-Type: application/json" --data-binary "@stream-ord1001.json"
-curl.exe -N -i -X POST http://localhost:5308/api/chat/stream -H "Content-Type: application/json" --data-binary "@stream-ord1002.json"
-curl.exe -i -X POST http://localhost:5308/api/chat/stream -H "Content-Type: application/json" --data-binary "@stream-empty.json"
+Your finished `Program.cs`:
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+
+if (only is "all" or "1") await Compare.RunAsync();
+if (only is "all" or "2") await StopEarly.RunAsync();
+if (only is "all" or "3") await Collect.RunAsync();
+if (only is "all" or "4") await Broken.RunAsync();
 ```
 
 ## 6. Expected Output
 
-The streamed text varies. Both successful bodies must be non-empty and should mention the order or packing. The content type for a successful stream is `text/plain`.
-
-The empty prompt must return:
-
-```text
-HTTP/1.1 400 Bad Request
-
-{"message":"Prompt is required."}
-```
+Times depend on your computer and provider. The pattern should hold: with streaming, the first text arrives much earlier, and the total time is about the same.
 
 ## 7. Verification
 
-1. Confirm the `ORD-1001` streamed body is not empty.
-2. Confirm the `ORD-1002` streamed body is not empty.
-3. Confirm the successful response content type is `text/plain`.
-4. Confirm `GetStreamingResponseAsync` is used.
-5. Confirm the empty prompt returns HTTP 400.
+1. Part 1: compare the two "first text" times.
+2. Part 2: the text stops shortly after 12.
+3. Part 3: the complete text equals all pieces joined together.
+4. **Try it.** Change the prompt in part 1 to "Reply with OK". Is streaming still useful?
+5. **Try it.** Remove the `catch` in part 4. What does the user see?
+6. **Think.** Your answers must be checked for forbidden words before anybody sees them. Can you stream? (Not directly. Either check the complete text, or check sentence by sentence.)
+
+> **In a web API**, you return the `IAsyncEnumerable` and ASP.NET Core sends each piece to the browser. Lab 02, Step 6 shows this.
+
+**Key takeaways**
+
+- Streaming improves the *waiting*, not the total time.
+- Pass a cancellation token, so that users can stop.
+- Plan for an answer that breaks in the middle.
+
+Next: [Lab 10 – Implementing Conversation History](10-Implementing-Conversation-History.md)

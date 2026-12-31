@@ -2,272 +2,457 @@
 
 ## 1. Context
 
-A portal cannot reliably parse a free-form sentence. **Structured output** asks the model to fill a C# type such as `OrderSummary` with `OrderId`, `CustomerName`, and `Total`.
+Your C# code works with objects such as `Order` or `Address`. A model works with text. `GetResponseAsync<T>()` connects the two: you pass a **type**, and you get an **object** of that type.
 
-Microsoft.Extensions.AI can request JSON that matches a type with `GetResponseAsync<T>`.
+```text
+C# type ─▶ JSON schema ─▶ model ─▶ JSON text ─▶ C# object
+         (created for you)            (converted for you)
+```
 
-This lab returns structured data for live SQL Server orders. `ORD-1001` is Northwind Retail with total `32.08`. `ORD-1002` is Contoso Cafe. Unknown order `ORD-9999` returns 404. After the model responds, the controller pins the known SQL values so a weak local model cannot change the order identity.
+> **Concept – JSON schema.** A formal description of the fields and types that you expect. Module 05, Lab 11 builds it step by step. Here .NET creates it from your class.
+
+> **Concept – your type is part of the prompt.** The model sees the names of your properties, their types and their `[Description]` texts. A property named `D1` helps nobody. `DeliveryDate` explains itself.
 
 ## 2. Goal
 
-Create a .NET 10 Web API named `StructuredChatApi`.
-
-When the API is running:
-
-- `GET /api/orders/ORD-1001/structured` returns HTTP 200 and JSON with `orderId` `ORD-1001` and `total` `32.08`
-- `GET /api/orders/ORD-1002/structured` returns HTTP 200 and JSON with `orderId` `ORD-1002`
-- `GET /api/orders/ORD-9999/structured` returns HTTP 404
+- Compare manual parsing with typed responses.
+- Improve the result with names, descriptions and enums.
+- Extract lists and nested objects.
+- Handle missing information and failed conversion.
 
 ## 3. Prerequisites
 
-- .NET 10 SDK
-- Docker Desktop
-- A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
+- .NET 10 SDK (`dotnet --version` prints `10.0.x`)
 - PowerShell or another terminal
-- `curl.exe` or another HTTP client
+- **One** AI provider: local Ollama (free, used for the outputs in this lab), a Groq API key, or an OpenAI API key
+
+Local setup with Docker Desktop. The `docker run` line is needed only the first time:
 
 ```powershell
-dotnet --version
-docker start learnpath-sql
-docker start learnpath-ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
-$env:GROQ_API_KEY = "<your-groq-key>"
-```
-
-If a container does not exist yet:
-
-```powershell
-docker run -d --name learnpath-sql -e "ACCEPT_EULA=Y" -e "MSSQL_SA_PASSWORD=LearnPath!2026" -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
 docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
+docker start learnpath-ollama
+docker exec learnpath-ollama ollama pull qwen2.5:3b
 ```
 
-Wait until SQL Server accepts connections. This lab is self-contained.
+To use a hosted provider instead, set its key in the terminal. Never write a key in a source file.
+
+```powershell
+$env:GROQ_API_KEY = "<your-groq-key>"
+# or
+$env:OPENAI_API_KEY = "<your-openai-key>"
+```
+
+This lab stands alone. You do not need code from any other lab.
 
 ## 4. Step-by-Step Practice
 
-### Step 1 – Create the Web API project
+### Step 1 – Create the project
 
 ```powershell
 mkdir C:\LearnPath\Module06\Lab11
 cd C:\LearnPath\Module06\Lab11
-dotnet new webapi -n StructuredChatApi -f net10.0 --use-controllers
-cd StructuredChatApi
-Remove-Item .\WeatherForecast.cs
-Remove-Item .\Controllers\WeatherForecastController.cs
-Remove-Item .\StructuredChatApi.http
+dotnet new console -n TypedResponses -f net10.0
+cd TypedResponses
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
-dotnet add package Microsoft.Data.SqlClient --version 6.1.8
 ```
 
-### Step 2 – Create the structured model and order store
-
-Create `Models\OrderSummary.cs`:
+**Replace the entire file:** `Program.cs`
 
 ```csharp
-namespace StructuredChatApi.Models;
-
-public sealed class OrderSummary
-{
-    public string OrderId { get; set; } = string.Empty;
-    public string CustomerName { get; set; } = string.Empty;
-    public decimal Total { get; set; }
-}
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
 ```
 
-Create `Services\OrderStore.cs`:
+Each step below adds one small file (one idea) and one line here, so you can run the ideas one at a time.
 
-```csharp
-using Microsoft.Data.SqlClient;
-
-namespace StructuredChatApi.Services;
-
-public sealed record OrderFact(string OrderId, string CustomerName, decimal Total);
-
-public sealed class OrderStore
-{
-    private const string Master = "Server=localhost,1433;Database=master;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-    private const string Database = "Server=localhost,1433;Database=NorthwindDotNet0611;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-
-    public async Task SeedAsync()
-    {
-        await using (SqlConnection connection = new(Master))
-        {
-            await connection.OpenAsync();
-            await using SqlCommand createDb = new("IF DB_ID('NorthwindDotNet0611') IS NULL CREATE DATABASE [NorthwindDotNet0611];", connection);
-            await createDb.ExecuteNonQueryAsync();
-        }
-
-        await using SqlConnection db = new(Database);
-        await db.OpenAsync();
-        await using SqlCommand seed = new("""
-            IF OBJECT_ID('dbo.Orders') IS NULL
-            CREATE TABLE dbo.Orders (OrderId nvarchar(20) PRIMARY KEY, CustomerName nvarchar(80) NOT NULL, Total decimal(10,2) NOT NULL);
-            MERGE dbo.Orders AS target
-            USING (VALUES
-                ('ORD-1001', 'Northwind Retail', 32.08),
-                ('ORD-1002', 'Contoso Cafe', 19.58)) AS source(OrderId, CustomerName, Total)
-            ON target.OrderId = source.OrderId
-            WHEN MATCHED THEN UPDATE SET CustomerName = source.CustomerName, Total = source.Total
-            WHEN NOT MATCHED THEN INSERT (OrderId, CustomerName, Total) VALUES (source.OrderId, source.CustomerName, source.Total);
-            """, db);
-        await seed.ExecuteNonQueryAsync();
-    }
-
-    public async Task<OrderFact?> FindAsync(string orderId)
-    {
-        await using SqlConnection db = new(Database);
-        await db.OpenAsync();
-        await using SqlCommand command = new("SELECT OrderId, CustomerName, Total FROM dbo.Orders WHERE OrderId = @orderId", db);
-        command.Parameters.AddWithValue("@orderId", orderId);
-        await using SqlDataReader reader = await command.ExecuteReaderAsync();
-        if (!await reader.ReadAsync())
-        {
-            return null;
-        }
-
-        return new OrderFact(reader.GetString(0), reader.GetString(1), reader.GetDecimal(2));
-    }
-}
-```
-
-### Step 3 – Register IChatClient
-
-Replace `Program.cs`:
+**Create:** `Ai.cs`
 
 ```csharp
 using System.ClientModel;
 using Microsoft.Extensions.AI;
 using OpenAI;
-using OpenAI.Chat;
-using StructuredChatApi.Services;
 
-var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddControllers();
-builder.Services.AddSingleton<OrderStore>();
-builder.Services.AddSingleton<IChatClient>(_ => CreateChatClient());
-
-var app = builder.Build();
-await app.Services.GetRequiredService<OrderStore>().SeedAsync();
-app.MapControllers();
-app.Run();
-
-static IChatClient CreateChatClient()
+public static class Ai
 {
-    string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
-    if (!string.IsNullOrWhiteSpace(groqKey))
+    public static string Provider { get; private set; } = "";
+    public static IChatClient Chat { get; } = CreateChatClient();
+
+    // Sends one prompt (plus an optional system message) and returns the reply text.
+    public static async Task<string> AskAsync(
+        string prompt, string? system = null, float temperature = 0f, int maxTokens = 200)
     {
-        Console.WriteLine("Provider: Groq");
-        return new ChatClient(
-            model: "openai/gpt-oss-20b",
-            credential: new ApiKeyCredential(groqKey),
-            options: new OpenAIClientOptions { Endpoint = new Uri("https://api.groq.com/openai/v1") })
-            .AsIChatClient();
+        List<ChatMessage> messages = [];
+        if (system is not null) messages.Add(new ChatMessage(ChatRole.System, system));
+        messages.Add(new ChatMessage(ChatRole.User, prompt));
+
+        ChatResponse response = await Chat.GetResponseAsync(messages, Options(temperature, maxTokens));
+        return response.Text.Trim();
     }
 
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
+    // The Groq model "thinks" before it answers, and thinking uses output tokens too.
+    public static ChatOptions Options(float temperature = 0f, int maxTokens = 200) => new()
     {
-        Console.WriteLine("Provider: OpenAI");
-        return new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient();
+        Temperature = temperature,
+        MaxOutputTokens = Provider == "Groq" ? maxTokens + 1000 : maxTokens
+    };
+
+    private static IChatClient CreateChatClient()
+    {
+        string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
+        if (!string.IsNullOrWhiteSpace(groqKey))
+            return Connect("Groq", "openai/gpt-oss-20b", groqKey, "https://api.groq.com/openai/v1");
+
+        string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        if (!string.IsNullOrWhiteSpace(openAiKey))
+            return Connect("OpenAI", "gpt-4.1-mini", openAiKey, "https://api.openai.com/v1");
+
+        string localModel = Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "qwen2.5:3b";
+        return Connect("Ollama", localModel, "ollama", "http://localhost:11434/v1");
     }
 
-    Console.WriteLine("Provider: Ollama");
-    return new ChatClient(
-        model: "llama3.2:1b",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIChatClient();
+    private static IChatClient Connect(string provider, string model, string key, string endpoint)
+    {
+        Provider = provider;
+        OpenAIClientOptions options = new()
+        {
+            Endpoint = new Uri(endpoint),
+            NetworkTimeout = TimeSpan.FromMinutes(3)
+        };
+        return new OpenAIClient(new ApiKeyCredential(key), options).GetChatClient(model).AsIChatClient();
+    }
 }
 ```
 
-HTTP is enough for this lab. Do not add HTTPS redirection.
+`Ai.cs` is plumbing, not the lesson. It picks a provider (Groq, then OpenAI, then local Ollama) and gives you `Ai.AskAsync(prompt)`, which sends one prompt and returns the text. Temperature is `0` by default, so that two runs differ because of **your change**, not because of chance.
 
-### Step 4 – Create OrdersController
+### Step 2 – Without and with a type
 
-Create `Controllers\OrdersController.cs`:
+**Create:** `TextOrType.cs`
 
 ```csharp
-using Microsoft.AspNetCore.Mvc;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
-using StructuredChatApi.Models;
-using StructuredChatApi.Services;
 
-namespace StructuredChatApi.Controllers;
+public sealed record Contact(string Name, string City, int Age);
 
-[ApiController]
-[Route("api/[controller]")]
-public class OrdersController(IChatClient chatClient, OrderStore orders) : ControllerBase
+public static class TextOrType
 {
-    [HttpGet("{orderId}/structured")]
-    public async Task<ActionResult<OrderSummary>> GetStructured(string orderId, CancellationToken cancellationToken)
+    public static async Task RunAsync()
     {
-        OrderFact? order = await orders.FindAsync(orderId);
-        if (order is null)
+        const string text = "Hi, I am Omar, 34, and I live in Lisbon.";
+
+        // WITHOUT a type: text, then a regular expression that hopes for a certain wording.
+        string reply = await Ai.AskAsync($"Extract the name, city and age: {text}");
+        Match match = Regex.Match(reply, @"^Name: (\w+), City: (\w+), Age: (\d+)$");
+        Console.WriteLine($"Reply   : {reply.ReplaceLineEndings(" / ")}");
+        Console.WriteLine($"Pattern : {(match.Success ? "matched" : "did not match, the wording is different")}\n");
+
+        // WITH a type.
+        foreach (string input in new[] { text, "Maria (52) from Rome is calling." })
         {
-            return NotFound(new { message = $"Order {orderId} was not found." });
+            ChatResponse<Contact> r = await Ai.Chat.GetResponseAsync<Contact>($"Extract the contact: {input}", Ai.Options());
+            Contact c = r.Result;
+            Console.WriteLine($"Object  : {c.Name} | {c.City} | next birthday: {c.Age + 1}");
         }
-
-        ChatResponse<OrderSummary> response = await chatClient.GetResponseAsync<OrderSummary>(
-            $"Return order {order.OrderId} for customer {order.CustomerName} with total {order.Total:0.00}.",
-            cancellationToken: cancellationToken);
-
-        OrderSummary summary = response.Result ?? new OrderSummary();
-        summary.OrderId = order.OrderId;
-        summary.CustomerName = order.CustomerName;
-        summary.Total = order.Total;
-        return Ok(summary);
     }
 }
 ```
 
-The controller asks for structured output, then pins the SQL values so a weak local model cannot change the order identity.
+Add this line at the end of `Program.cs`, then run it:
 
-### Step 5 – Build
+```csharp
+if (only is "all" or "1") await TextOrType.RunAsync();
+```
 
 ```powershell
-dotnet build
+dotnet run -- 1
 ```
+
+Output:
+
+```text
+Reply   : From the provided information, we can extract the following details: /  / - Name: Omar / - City: Lisbon / - Age: 34
+Pattern : did not match, the wording is different
+
+Object  : Omar | Lisbon | next birthday: 35
+Object  : Maria | Rome | next birthday: 53
+```
+
+`c.Age + 1` works because `Age` is a real `int`. The two inputs have different wording, and the code did not change.
+
+### Step 3 – Names, descriptions and enums guide the model
+
+> **Concept.** An **enum** limits the model to values that you allow. `[Description]` explains what a value or property means.
+
+**Create:** `GuideTheModel.cs`
+
+```csharp
+using System.ComponentModel;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.Extensions.AI;
+
+public sealed record VagueTicket(string Type, string Level);
+
+public enum Topic { Delivery, Damage, Payment, Other }
+public enum Urgency { Low, Normal, High }
+
+public sealed record ClearTicket(
+    [property: Description("The main reason why the customer writes")] Topic Topic,
+    [property: Description("High only if the customer names a deadline of today or tomorrow, or a danger. Low if there is no hurry")] Urgency Urgency);
+
+public static class GuideTheModel
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() },
+        TypeInfoResolver = new System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver()
+    };
+
+    public static async Task RunAsync()
+    {
+        foreach (string message in new[]
+        {
+            "The mug is cracked. No rush, I have others.",
+            "Where is my parcel? The party is tomorrow!",
+            "I was charged twice."
+        })
+        {
+            VagueTicket vague = (await Ai.Chat.GetResponseAsync<VagueTicket>($"Classify: {message}", Ai.Options())).Result;
+            ClearTicket clear = (await Ai.Chat.GetResponseAsync<ClearTicket>($"Classify the customer message: {message}", Json, Ai.Options())).Result;
+            Console.WriteLine($"{message}\n   vague type: {vague.Type} / {vague.Level}\n   clear type: {clear.Topic} / {clear.Urgency}");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "2") await GuideTheModel.RunAsync();
+```
+
+```powershell
+dotnet run -- 2
+```
+
+Output:
+
+```text
+The mug is cracked. No rush, I have others.
+   vague type: repair / minor
+   clear type: Damage / Low
+Where is my parcel? The party is tomorrow!
+   vague type: mixed / query
+   clear type: Delivery / High
+I was charged twice.
+   vague type: Fraudulent Activity / Low
+   clear type: Payment / Low
+```
+
+**What changed?** With `string` properties the model chooses its own words, so you cannot count or sort them. With enums, each value is one that your code knows, and can be used in a `switch`. The *choice* can still be wrong, so test it with your own examples. Here `Low` for a double charge is open to discussion: our description says nothing about money. If you want `Normal`, write that rule into the description.
+
+### Step 4 – Lists and nested objects
+
+**Create:** `NestedData.cs`
+
+```csharp
+using Microsoft.Extensions.AI;
+
+public sealed record OrderLine(string Product, int Quantity);
+public sealed record IncomingOrder(string Customer, List<OrderLine> Lines);
+
+public static class NestedData
+{
+    private static readonly Dictionary<string, decimal> Prices = new(StringComparer.OrdinalIgnoreCase) { ["tea"] = 12.50m, ["mug"] = 7.08m };
+
+    public static async Task RunAsync()
+    {
+        foreach (string mail in new[]
+        {
+            "Hello, Contoso Cafe here. We need 2 tea and 1 mug.",
+            "Fabrikam would like five mug please."
+        })
+        {
+            IncomingOrder order = (await Ai.Chat.GetResponseAsync<IncomingOrder>(
+                $"Extract the order. Product is one of: tea, mug (singular).\n{mail}", Ai.Options())).Result;
+            decimal total = order.Lines.Sum(l => Prices.GetValueOrDefault(l.Product) * l.Quantity);   // C# does the arithmetic
+            Console.WriteLine($"{order.Customer}: {string.Join(", ", order.Lines.Select(l => $"{l.Quantity} x {l.Product}"))} = {total:0.00}");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "3") await NestedData.RunAsync();
+```
+
+```powershell
+dotnet run -- 3
+```
+
+Output:
+
+```text
+Contoso Cafe: 2 x tea, 1 x mug = 32.08
+Fabrikam: 5 x mug = 35.40
+```
+
+The model **reads**, and C# **calculates**. The price comes from our own list, never from the model.
+
+### Step 5 – Missing information
+
+> **Concept.** If a property is required, the model must write *something*, even if the text does not contain it. So it invents a value. A **nullable** property (`string?`) and an instruction give it an honest way out.
+
+**Create:** `Missing.cs`
+
+```csharp
+using System.ComponentModel;
+using Microsoft.Extensions.AI;
+
+public sealed record MustHavePhone(string Name, string Phone);
+public sealed record MayHavePhone(string Name, [property: Description("null if the text contains no phone number")] string? Phone);
+
+public static class Missing
+{
+    public static async Task RunAsync()
+    {
+        const string text = "Please call Asha back.";
+        MustHavePhone must = (await Ai.Chat.GetResponseAsync<MustHavePhone>($"Extract the contact: {text}", Ai.Options())).Result;
+        MayHavePhone may = (await Ai.Chat.GetResponseAsync<MayHavePhone>(
+            $"Extract the contact. Use null for anything that the text does not say: {text}", Ai.Options())).Result;
+        Console.WriteLine($"required : '{must.Phone}'");
+        Console.WriteLine($"nullable : {(may.Phone is null ? "null, so the program can ask for it" : $"'{may.Phone}'")}");
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "4") await Missing.RunAsync();
+```
+
+```powershell
+dotnet run -- 4
+```
+
+Output:
+
+```text
+required : 'Please call me back'
+nullable : null, so the program can ask for it
+```
+
+**Read the output.** The required field had to contain *something*, so the model wrote text that is not a phone number. The type `string` accepts it, and the program would try to call it. The nullable field says honestly: there is no number.
+
+### Step 6 – When the conversion fails
+
+**Create:** `SafeResult.cs`
+
+```csharp
+using Microsoft.Extensions.AI;
+
+public static class SafeResult
+{
+    private static void Show(string label, string modelText)
+    {
+        ChatResponse<Contact> r = new(new ChatResponse(new ChatMessage(ChatRole.Assistant, modelText)),
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+            { TypeInfoResolver = new System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver() });
+
+        if (!r.TryGetResult(out Contact? contact)) Console.WriteLine($"{label,-13}: could not be converted");
+        else if (contact.Age is < 0 or > 120) Console.WriteLine($"{label,-13}: converted, but age {contact.Age} is not possible");
+        else Console.WriteLine($"{label,-13}: OK, {contact.Name}");
+    }
+
+    public static Task RunAsync()
+    {
+        Show("good", """{"name":"Omar","city":"Lisbon","age":34}""");
+        Show("cut off", """{"name":"Omar","city":"Lis""");
+        Show("plain text", "Omar lives in Lisbon.");
+        Show("wrong value", """{"name":"Omar","city":"Lisbon","age":340}""");
+        return Task.CompletedTask;
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "5") await SafeResult.RunAsync();
+```
+
+```powershell
+dotnet run -- 5
+```
+
+Output:
+
+```text
+good         : OK, Omar
+cut off      : could not be converted
+plain text   : could not be converted
+wrong value  : converted, but age 340 is not possible
+```
+
+`r.Result` throws an exception for the second and third case. `TryGetResult` lets you decide what to do: ask again, use a default, or send the text to a person. The last case shows that a correct *shape* is not a correct *value*.
 
 ## 5. Execution
 
-```powershell
-dotnet run --urls http://localhost:5310
-```
+Run every part in order:
 
 ```powershell
-curl.exe -i http://localhost:5310/api/orders/ORD-1001/structured
-curl.exe -i http://localhost:5310/api/orders/ORD-1002/structured
-curl.exe -i http://localhost:5310/api/orders/ORD-9999/structured
+dotnet run
+```
+
+Or run one part, for example part 2:
+
+```powershell
+dotnet run -- 2
+```
+
+Your finished `Program.cs`:
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+
+if (only is "all" or "1") await TextOrType.RunAsync();
+if (only is "all" or "2") await GuideTheModel.RunAsync();
+if (only is "all" or "3") await NestedData.RunAsync();
+if (only is "all" or "4") await Missing.RunAsync();
+if (only is "all" or "5") await SafeResult.RunAsync();
 ```
 
 ## 6. Expected Output
 
-```text
-HTTP/1.1 200 OK
-
-{"orderId":"ORD-1001","customerName":"Northwind Retail","total":32.08}
-```
-
-```text
-HTTP/1.1 200 OK
-
-{"orderId":"ORD-1002","customerName":"Contoso Cafe","total":19.58}
-```
-
-The unknown order must return:
-
-```text
-HTTP/1.1 404 Not Found
-
-{"message":"Order ORD-9999 was not found."}
-```
+| | Text + pattern | `GetResponseAsync<T>` |
+|---|---|---|
+| Different wording | Breaks | Works |
+| Types | All text | `int`, `enum`, lists, objects |
+| Wrong shape | Unnoticed | `TryGetResult` returns `false` |
+| Wrong value | Unnoticed | **Still your job** |
 
 ## 7. Verification
 
-1. Confirm the `ORD-1001` structured response returns `ORD-1001` and `32.08`.
-2. Confirm the `ORD-1002` structured response returns `ORD-1002` and `Contoso Cafe`.
-3. Confirm `GET /api/orders/ORD-9999/structured` returns 404.
-4. Confirm the controller uses `GetResponseAsync<OrderSummary>`.
-5. Confirm the response is JSON with named fields.
+1. Part 1: two objects from two different sentences.
+2. Part 3: the first total is `32.08` (2 × 12.50 + 7.08).
+3. Part 5: one good, two not converted, one impossible value.
+4. **Try it.** Add a topic `Compliment` and test "I love your tea!".
+5. **Try it.** Rename `Urgency` to `U` and remove its description. Does the quality change?
+
+**Key takeaways**
+
+- Pass a type, and get an object.
+- Good names, descriptions and enums are part of your prompt.
+- Use nullable properties for information that can be missing, and check values in C#.
+
+Next: [Lab 12 – Implementing Function Calling in .NET](12-Implementing-Function-Calling-In-DotNet.md)

@@ -2,51 +2,53 @@
 
 ## 1. Context
 
-Northwind Retail wants a small C# program that asks a language model about live orders. A warehouse user cares about `ORD-1001` for Northwind Retail (total `32.08`, `SKU-TEA` `12.50`, `SKU-MUG` `7.08`) and `ORD-1002` for Contoso Cafe. The first AI application does four things:
+An AI application is an ordinary C# program with one unusual step: it sends text to a model and gets text back.
 
-1. Read live order facts from SQL Server.
-2. Read a provider key from the environment.
-3. Send a prompt to a chat model.
-4. Print the model reply.
+```text
+input ─▶ your C# code builds a prompt ─▶ model ─▶ your C# code uses the reply
+```
 
-This lab uses `Microsoft.Extensions.AI` so the same `IChatClient` call works with Groq, OpenAI, or a local Ollama model. Chat prefers `GROQ_API_KEY`, then `OPENAI_API_KEY`, then Ollama `llama3.2:1b`.
+> **Concept – what is different from a normal method call?**
+>
+> | A normal method | A model call |
+> |---|---|
+> | Same input, same output | The wording can change |
+> | Takes microseconds | Takes seconds, so use `async`/`await` |
+> | Free | Costs tokens |
+> | Fails with an exception | Can also "fail" with a wrong but polite answer |
+
+> **Concept – `IChatClient`.** This is Microsoft's common interface for chat models, from the package `Microsoft.Extensions.AI`. You write your code against the interface, and one line decides which provider is behind it. Lab 05 looks at it in detail.
 
 ## 2. Goal
 
-Create a .NET 10 console application named `FirstAiApp`.
-
-When SQL Server and a chat provider are available, the application must print:
-
-- The selected provider name
-- A non-empty reply about `ORD-1001`
-- A non-empty reply about `ORD-1002`
-- `Order ORD-9999: not found`
-- `Prompt '': rejected`
+- Make your first model call in a few lines.
+- Turn one model into several features by changing only the prompt.
+- Give the model your data, and compare the answer with and without it.
+- Protect the application from empty input.
 
 ## 3. Prerequisites
 
-- .NET 10 SDK
-- Docker Desktop
-- A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
+- .NET 10 SDK (`dotnet --version` prints `10.0.x`)
 - PowerShell or another terminal
+- **One** AI provider: local Ollama (free, used for the outputs in this lab), a Groq API key, or an OpenAI API key
+
+Local setup with Docker Desktop. The `docker run` line is needed only the first time:
 
 ```powershell
-dotnet --version
-docker start learnpath-sql
-docker start learnpath-ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
-$env:GROQ_API_KEY = "<your-groq-key>"
-```
-
-If a container does not exist yet:
-
-```powershell
-docker run -d --name learnpath-sql -e "ACCEPT_EULA=Y" -e "MSSQL_SA_PASSWORD=LearnPath!2026" -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
 docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
+docker start learnpath-ollama
+docker exec learnpath-ollama ollama pull qwen2.5:3b
 ```
 
-Wait until SQL Server accepts connections. Never commit a key. This lab is self-contained.
+To use a hosted provider instead, set its key in the terminal. Never write a key in a source file.
+
+```powershell
+$env:GROQ_API_KEY = "<your-groq-key>"
+# or
+$env:OPENAI_API_KEY = "<your-openai-key>"
+```
+
+This lab stands alone. You do not need code from any other lab.
 
 ## 4. Step-by-Step Practice
 
@@ -59,157 +61,299 @@ dotnet new console -n FirstAiApp -f net10.0
 cd FirstAiApp
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
-dotnet add package Microsoft.Data.SqlClient --version 6.1.8
 ```
 
-### Step 2 – Replace Program.cs
+**Replace the entire file:** `Program.cs`
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+```
+
+Each step below adds one small file (one idea) and one line here, so you can run the ideas one at a time.
+
+### Step 2 – The smallest AI application
+
+A model call needs three things: an **address**, a **key** and a **model name**.
+
+**Create:** `HelloModel.cs`
 
 ```csharp
 using System.ClientModel;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.AI;
 using OpenAI;
-using OpenAI.Chat;
 
-await SeedOrdersAsync();
-(string provider, IChatClient client) = CreateChatClient();
-Console.WriteLine($"Provider: {provider}");
-
-await SummarizeAsync(client, "ORD-1001");
-await SummarizeAsync(client, "ORD-1002");
-await SummarizeAsync(client, "ORD-9999");
-await SummarizePromptAsync(client, "   ");
-
-static async Task SummarizeAsync(IChatClient client, string orderId)
+public static class HelloModel
 {
-    OrderFact? order = await ReadOrderAsync(orderId);
-    if (order is null)
+    public static IChatClient CreateClient()
     {
-        Console.WriteLine($"Order {orderId}: not found");
-        return;
+        string? groq = Environment.GetEnvironmentVariable("GROQ_API_KEY");
+        string? openAi = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+
+        (string address, string key, string model) =
+            !string.IsNullOrWhiteSpace(groq) ? ("https://api.groq.com/openai/v1", groq, "openai/gpt-oss-20b")
+            : !string.IsNullOrWhiteSpace(openAi) ? ("https://api.openai.com/v1", openAi, "gpt-4.1-mini")
+            : ("http://localhost:11434/v1", "ollama", "qwen2.5:3b");      // local, no real key needed
+
+        OpenAIClientOptions options = new() { Endpoint = new Uri(address), NetworkTimeout = TimeSpan.FromMinutes(3) };
+        return new OpenAIClient(new ApiKeyCredential(key), options)
+            .GetChatClient(model)      // the provider's own class
+            .AsIChatClient();          // seen through the common interface
     }
 
-    string prompt =
-        $"Summarize order {order.OrderId} for {order.CustomerName}. " +
-        $"The total is {order.Total:0.00}. SKU-TEA is 12.50 and SKU-MUG is 7.08. Reply in one sentence.";
-    await SummarizePromptAsync(client, prompt, order.OrderId);
+    public static async Task RunAsync()
+    {
+        IChatClient client = CreateClient();                                             // 1. connect
+        ChatResponse response = await client.GetResponseAsync("Say hello to a new .NET developer in one sentence."); // 2. ask
+        Console.WriteLine(response.Text);                                                // 3. use the reply
+    }
 }
-
-static async Task SummarizePromptAsync(IChatClient client, string prompt, string? orderId = null)
-{
-    if (string.IsNullOrWhiteSpace(prompt))
-    {
-        Console.WriteLine("Prompt '': rejected");
-        return;
-    }
-
-    ChatResponse response = await client.GetResponseAsync(prompt);
-    Console.WriteLine($"Order {orderId}: {response.Text}");
-}
-
-static async Task SeedOrdersAsync()
-{
-    const string master = "Server=localhost,1433;Database=master;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-    await using (SqlConnection connection = new(master))
-    {
-        await connection.OpenAsync();
-        await using SqlCommand createDb = new("IF DB_ID('NorthwindDotNet0601') IS NULL CREATE DATABASE [NorthwindDotNet0601];", connection);
-        await createDb.ExecuteNonQueryAsync();
-    }
-
-    await using SqlConnection db = new("Server=localhost,1433;Database=NorthwindDotNet0601;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True");
-    await db.OpenAsync();
-    await using SqlCommand seed = new("""
-        IF OBJECT_ID('dbo.Orders') IS NULL
-        CREATE TABLE dbo.Orders (OrderId nvarchar(20) PRIMARY KEY, CustomerName nvarchar(80) NOT NULL, Total decimal(10,2) NOT NULL);
-        MERGE dbo.Orders AS target
-        USING (VALUES
-            ('ORD-1001', 'Northwind Retail', 32.08),
-            ('ORD-1002', 'Contoso Cafe', 19.58)) AS source(OrderId, CustomerName, Total)
-        ON target.OrderId = source.OrderId
-        WHEN MATCHED THEN UPDATE SET CustomerName = source.CustomerName, Total = source.Total
-        WHEN NOT MATCHED THEN INSERT (OrderId, CustomerName, Total) VALUES (source.OrderId, source.CustomerName, source.Total);
-        """, db);
-    await seed.ExecuteNonQueryAsync();
-}
-
-static async Task<OrderFact?> ReadOrderAsync(string orderId)
-{
-    await using SqlConnection db = new("Server=localhost,1433;Database=NorthwindDotNet0601;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True");
-    await db.OpenAsync();
-    await using SqlCommand command = new("SELECT OrderId, CustomerName, Total FROM dbo.Orders WHERE OrderId = @orderId", db);
-    command.Parameters.AddWithValue("@orderId", orderId);
-    await using SqlDataReader reader = await command.ExecuteReaderAsync();
-    if (!await reader.ReadAsync())
-    {
-        return null;
-    }
-
-    return new OrderFact(reader.GetString(0), reader.GetString(1), reader.GetDecimal(2));
-}
-
-static (string Provider, IChatClient Client) CreateChatClient()
-{
-    string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
-    if (!string.IsNullOrWhiteSpace(groqKey))
-    {
-        ChatClient groq = new(
-            model: "openai/gpt-oss-20b",
-            credential: new ApiKeyCredential(groqKey),
-            options: new OpenAIClientOptions { Endpoint = new Uri("https://api.groq.com/openai/v1") });
-        return ("Groq", groq.AsIChatClient());
-    }
-
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
-    {
-        return ("OpenAI", new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient());
-    }
-
-    ChatClient ollama = new(
-        model: "llama3.2:1b",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") });
-    return ("Ollama", ollama.AsIChatClient());
-}
-
-internal sealed record OrderFact(string OrderId, string CustomerName, decimal Total);
 ```
 
-The application prefers Groq, then OpenAI, then Ollama. `AsIChatClient()` hides the provider SDK behind `IChatClient`. Order totals come from SQL Server, so the prompt uses the live `32.08` value for `ORD-1001`.
+Add this line at the end of `Program.cs`, then run it:
 
-### Step 3 – Build
+```csharp
+if (only is "all" or "1") await HelloModel.RunAsync();
+```
 
 ```powershell
-dotnet build
+dotnet run -- 1
 ```
 
+Output:
+
+```text
+Hello, fellow .NET developer! It's great to have you on board and excited to see the exciting projects you'll be working on.
+```
+
+Run it a second time. The wording may change, because we did not set a temperature.
+
+### Step 3 – One model, many features
+
+> **Concept.** In a normal program each feature needs its own algorithm. Here the **prompt** is the feature. The C# code below is the same for all four.
+
+**Create:** `ManyFeatures.cs`
+
+```csharp
+using Microsoft.Extensions.AI;
+
+public static class ManyFeatures
+{
+    public static async Task RunAsync()
+    {
+        IChatClient client = HelloModel.CreateClient();
+        const string note = "The delivery arrived on Friday. Two mugs were broken, so the customer wants new ones by Monday.";
+
+        Dictionary<string, string> features = new()
+        {
+            ["Summarize"] = "Summarize this text in at most 8 words.",
+            ["Translate"] = "Translate this text to Spanish. Reply with the translation only.",
+            ["Extract"]   = "Which day does the customer need the new mugs? Reply with one word.",
+            ["Classify"]  = "Is this text a Complaint or a Compliment? Reply with one word."
+        };
+
+        foreach (var (name, instruction) in features)
+        {
+            ChatResponse r = await client.GetResponseAsync($"{instruction}\n\nText: {note}", new ChatOptions { Temperature = 0 });
+            Console.WriteLine($"{name,-9}: {r.Text.Trim()}");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "2") await ManyFeatures.RunAsync();
+```
+
+```powershell
+dotnet run -- 2
+```
+
+Output:
+
+```text
+Summarize: Delivery arrived, two mugs broken; new ones needed by Monday.
+Translate: El envío llegó el viernes. Dos tazas estaban rotas, por lo que el cliente quiere nuevas por lunes.
+Extract  : Monday
+Classify : Complaint
+```
+
+### Step 4 – Without your data and with your data
+
+> **Concept.** The model was trained on public text. It knows nothing about your orders. Your application must **look up** the facts and put them in the prompt.
+
+**Create:** `YourData.cs`
+
+```csharp
+using Microsoft.Extensions.AI;
+
+public static class YourData
+{
+    // Stands in for a database, so that the lab needs no server.
+    private static readonly Dictionary<string, string> Orders = new()
+    {
+        ["ORD-1001"] = "status: shipped, total: 32.08, arrives: Friday",
+        ["ORD-1002"] = "status: waiting for payment, total: 12.50"
+    };
+
+    public static async Task RunAsync()
+    {
+        IChatClient client = HelloModel.CreateClient();
+        ChatOptions options = new() { Temperature = 0 };
+
+        ChatResponse without = await client.GetResponseAsync("When does order ORD-1001 arrive? Answer in one short sentence.", options);
+        Console.WriteLine($"WITHOUT data : {without.Text.Trim()}\n");
+
+        foreach (string id in new[] { "ORD-1001", "ORD-1002", "ORD-9999" })
+        {
+            if (!Orders.TryGetValue(id, out string? facts))
+            {
+                Console.WriteLine($"{id}: not found, so the model is not called");
+                continue;
+            }
+            ChatResponse with = await client.GetResponseAsync(
+                $"Tell the customer in one short sentence how their order is doing. Use only these facts.\nOrder {id}: {facts}", options);
+            Console.WriteLine($"{id}: {with.Text.Trim()}");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "3") await YourData.RunAsync();
+```
+
+```powershell
+dotnet run -- 3
+```
+
+Output:
+
+```text
+WITHOUT data : I don't have real-time information, so I can't tell when order ORD-1001 arrives. Check with your account for the latest update.
+
+ORD-1001: Your order ORD-1001 has been shipped and is expected to arrive by Friday.
+ORD-1002: Your order ORD-1002 is waiting for payment and the total amount is 12.50.
+ORD-9999: not found, so the model is not called
+```
+
+**What changed?** Without data, the model cannot know the arrival day. With data, each answer matches its order. For `ORD-9999`, normal C# code gives the answer: if there are no facts, do not ask a model to write about them.
+
+### Step 5 – Bad input
+
+**Create:** `SafeInput.cs`
+
+```csharp
+using Microsoft.Extensions.AI;
+
+public static class SafeInput
+{
+    private static async Task<string> AskAsync(IChatClient client, string? question)
+    {
+        if (string.IsNullOrWhiteSpace(question)) return "Please type a question.";
+        if (question.Length > 500) return $"Your question has {question.Length} characters. The limit is 500.";
+        try
+        {
+            ChatResponse r = await client.GetResponseAsync(question, new ChatOptions { Temperature = 0, MaxOutputTokens = 1000 });
+            return r.Text.Trim();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  (log for the developer: {ex.GetType().Name})");
+            return "The assistant is not available. Please try again later.";
+        }
+    }
+
+    public static async Task RunAsync()
+    {
+        IChatClient client = HelloModel.CreateClient();
+        Console.WriteLine("normal   : " + await AskAsync(client, "What is 2 + 3? Reply with the number only."));
+        Console.WriteLine("empty    : " + await AskAsync(client, "   "));
+        Console.WriteLine("too long : " + await AskAsync(client, new string('x', 2000)));
+
+        IChatClient broken = new OpenAI.OpenAIClient(new System.ClientModel.ApiKeyCredential("x"),
+            new OpenAI.OpenAIClientOptions { Endpoint = new Uri("http://localhost:9/v1") }).GetChatClient("x").AsIChatClient();
+        Console.WriteLine("no server: " + await AskAsync(broken, "Hello?"));
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "4") await SafeInput.RunAsync();
+```
+
+```powershell
+dotnet run -- 4
+```
+
+Output:
+
+```text
+normal   : 5
+empty    : Please type a question.
+too long : Your question has 2000 characters. The limit is 500.
+  (log for the developer: AggregateException)
+no server: The assistant is not available. Please try again later.
+```
+
+Checks in C# are free. Only the first question used tokens. The user sees a friendly sentence, and the technical detail goes to the log.
+
 ## 5. Execution
+
+Run every part in order:
 
 ```powershell
 dotnet run
 ```
 
-## 6. Expected Output
+Or run one part, for example part 2:
 
-The reply text varies. The output must look similar to:
-
-```text
-Provider: Groq
-Order ORD-1001: Order ORD-1001 for Northwind Retail totals 32.08.
-Order ORD-1002: Order ORD-1002 for Contoso Cafe totals 19.58.
-Order ORD-9999: not found
-Prompt '': rejected
+```powershell
+dotnet run -- 2
 ```
 
-If hosted keys are unset, the provider line is `Provider: Ollama`.
+Your finished `Program.cs`:
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+
+if (only is "all" or "1") await HelloModel.RunAsync();
+if (only is "all" or "2") await ManyFeatures.RunAsync();
+if (only is "all" or "3") await YourData.RunAsync();
+if (only is "all" or "4") await SafeInput.RunAsync();
+```
+
+## 6. Expected Output
+
+| Part | The idea |
+|---|---|
+| 1 | Connect, ask, use the reply |
+| 2 | The prompt is the feature |
+| 3 | No data in the prompt means no real answer |
+| 4 | Check the input before the call, and catch errors after it |
 
 ## 7. Verification
 
-1. Confirm the provider line matches the key or local model you configured.
-2. Confirm the `ORD-1001` reply is not empty and the SQL total is `32.08`.
-3. Confirm the `ORD-1002` reply is not empty.
-4. Confirm `ORD-9999` prints `not found`.
-5. Confirm the empty prompt is rejected.
-6. Confirm the key is read from the environment, not from `Program.cs`.
-7. Clear hosted keys and rerun with Ollama started. The provider must be `Ollama`.
+1. Part 2 prints four different kinds of results from the same text.
+2. Part 3 mentions Friday for `ORD-1001` only when the facts are supplied.
+3. Part 4 calls the model once for four inputs.
+4. **Try it.** Add a fifth feature to part 2: "Write a polite reply". How many lines of C# did you change?
+5. **Try it.** Add order `ORD-1003` with your own facts.
+
+**Key takeaways**
+
+- An AI application is normal C# plus a model call.
+- You bring the facts and the checks. The model brings the language.
+
+Next: [Lab 02 – Integrating OpenAI with ASP.NET Core](02-Integrating-OpenAI-With-ASPNETCore.md)

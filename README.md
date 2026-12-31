@@ -1,135 +1,88 @@
 # Module 06 – AI Development with .NET
 
-This module builds production-style AI integration for Northwind Retail. Warehouse and support staff ask about live orders such as `ORD-1001` (total `32.08`, `SKU-TEA` `12.50`, `SKU-MUG` `7.08`) and `ORD-1002` for Contoso Cafe. Unknown orders such as `ORD-9999` must fail cleanly. You will call Groq, OpenAI, Azure OpenAI, and local Ollama models from .NET 10, then use Microsoft.Extensions.AI so the same application can switch providers, stream tokens, keep conversation history, call functions, and survive timeouts.
+This module shows the .NET tools for AI applications. The main one is **Microsoft.Extensions.AI** with its interface `IChatClient`. With it, the same code works with Groq, OpenAI, Azure OpenAI and Ollama.
 
-Each lab is independently executable. Labs print or return more than one Northwind variation and include corner cases such as an empty prompt, an unknown order, an unknown provider, a missing Azure setting, or missing token usage.
+## How each lab works
+
+Each lab is an **independent lesson about one topic**. It is not a part of a larger project, and you do not need code from any other lab. You can start with the lab that interests you.
+
+Every lab follows the same path:
+
+1. **Context** explains the idea in simple words, with an everyday comparison.
+2. Each step starts with a **Concept** box. You read *what* and *why* before you write code.
+3. You add **one small file per idea** and run only this part, for example `dotnet run -- 2`.
+4. You compare: **without and with** the concept, or several inputs with the same code.
+5. **Read the output** explains what you see, including mistakes that models make.
+6. **Verification** has checks, small experiments (**Try it**) and the key takeaways.
+
+> **Your output will look different.** Models do not always write the same words. The printed outputs come from real runs with the local model named below. Compare the *pattern*, not each word. Labs or parts that do not call a model are marked, and there your output should match.
 
 ## Learning objectives
 
-- Build a first AI application in .NET that reads live order facts.
-- Integrate Groq, OpenAI, Azure OpenAI, and Ollama with ASP.NET Core.
-- Use `Microsoft.Extensions.AI`, `IChatClient`, and `IEmbeddingGenerator`.
-- Create a provider-independent AI service.
-- Stream responses and keep conversation history.
-- Return structured output and execute function calls.
-- Switch providers and add retry, timeout, and fallback.
-- Measure token consumption and estimated cost.
-- Handle empty prompts, unknown orders, unknown providers, and local fallbacks.
+- Make a model call from a console program and from an ASP.NET Core API.
+- Keep keys and settings outside the code.
+- Use, wrap and implement `IChatClient` and `IEmbeddingGenerator`.
+- Stream answers, keep a conversation and get typed objects.
+- Let a model call C# methods safely.
+- Switch providers, handle failures and watch the costs.
 
 ## Prerequisites
 
-- ASP.NET Core Web API experience.
-- Generative AI concepts from Module 05, or equivalent knowledge of prompts, tokens, and chat completions.
-- Docker Desktop running.
+- C# with `async`/`await`, interfaces and records.
+- The basic ideas from Module 05: prompt, token, temperature.
+- ASP.NET Core basics for Lab 02 only.
 
-## Required software and technology
+## Setup
 
-- .NET 10 SDK
-- Git
-- Docker Desktop
-- SQL Server container `learnpath-sql` on `localhost,1433` for labs that look up orders
-- Ollama container `learnpath-ollama` with `llama3.2:1b` and `nomic-embed-text`
-- A Groq API key or an OpenAI API key for hosted chat. Chat prefers `GROQ_API_KEY`, then `OPENAI_API_KEY`, then Ollama `llama3.2:1b` at `http://localhost:11434/v1` with key `ollama`.
-- Groq chat model `openai/gpt-oss-20b`. OpenAI chat model `gpt-4.1-mini`.
-- Embeddings use OpenAI `text-embedding-3-small` when `OPENAI_API_KEY` is set, otherwise Ollama `nomic-embed-text`.
-- An Azure OpenAI resource for the Azure path in Lab 03. The same lab can run locally when Azure is not configured.
+You need the **.NET 10 SDK** and **one** model provider. The labs choose a provider in this order:
 
-Store keys in environment variables. Do not place real keys in source files.
+| Provider | Setting | Chat model |
+|---|---|---|
+| Groq (hosted) | `GROQ_API_KEY` | `openai/gpt-oss-20b` |
+| OpenAI (hosted) | `OPENAI_API_KEY` | `gpt-4.1-mini` |
+| Ollama (local, free) | nothing | `qwen2.5:3b` |
 
-Start the local services before a lab that names them:
+A few labs are about one provider or use another order. They say so in their prerequisites.
+
+For the local way, install Docker Desktop and run this once:
 
 ```powershell
-docker start learnpath-sql
-docker start learnpath-ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
-docker exec learnpath-ollama ollama pull nomic-embed-text
-```
-
-If a container does not exist yet:
-
-```powershell
-docker run -d --name learnpath-sql -e "ACCEPT_EULA=Y" -e "MSSQL_SA_PASSWORD=LearnPath!2026" -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
 docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
-docker exec learnpath-ollama ollama pull nomic-embed-text
+docker exec learnpath-ollama ollama pull qwen2.5:3b   # chat
+docker exec learnpath-ollama ollama pull nomic-embed-text   # embeddings
+docker exec learnpath-ollama ollama pull llama3.2:1b   # small model for comparisons
 ```
 
-Wait until SQL Server accepts connections. The first start can take about 20 seconds. Labs that look up orders create their own database and seed `ORD-1001` and `ORD-1002`.
+Later, `docker start learnpath-ollama` is enough. Without a graphics card, a short answer takes some seconds.
 
-SQL Server connection values used by those labs:
+> **Why `qwen2.5:3b`?** The smaller `llama3.2:1b` is faster, but it often failed at classification and tool calls when we tested the labs. On a computer with little memory you can still use it: `$env:OLLAMA_MODEL = "llama3.2:1b"`.
 
-- Server: `localhost,1433`
-- User: `sa`
-- Password: `LearnPath!2026`
-- `TrustServerCertificate=True`
+Never write a real API key in a source file. Use environment variables or user secrets.
 
-## Shared Northwind scenario
-
-| Identifier | Meaning |
-| --- | --- |
-| `ORD-1001` | Northwind Retail order, total `32.08` |
-| `ORD-1002` | Contoso Cafe order |
-| `SKU-TEA` | Masala tea, unit price `12.50` |
-| `SKU-MUG` | Ceramic mug, unit price `7.08` |
-| `ORD-9999` | Unknown order used as a 404 or not-found corner case |
+All example data is in memory. You do not need SQL Server or Redis for this module. Labs 06 and 14 work without any model. Only one part of Lab 03 needs an Azure subscription.
 
 ## Labs
 
-1. [Creating Your First AI Application Using .NET](Labs/01-Creating-First-AI-Application-Using-DotNet.md)
-2. [Integrating OpenAI with ASP.NET Core](Labs/02-Integrating-OpenAI-With-ASPNETCore.md)
-3. [Integrating Azure OpenAI with .NET](Labs/03-Integrating-Azure-OpenAI-With-DotNet.md)
-4. [Integrating Local LLMs Using Ollama](Labs/04-Integrating-Local-LLMs-Using-Ollama.md)
-5. [Understanding Microsoft.Extensions.AI](Labs/05-Understanding-Microsoft-Extensions-AI.md)
-6. [Implementing IChatClient](Labs/06-Implementing-IChatClient.md)
-7. [Implementing IEmbeddingGenerator](Labs/07-Implementing-IEmbeddingGenerator.md)
-8. [Creating a Provider-Independent AI Service](Labs/08-Creating-Provider-Independent-AI-Service.md)
-9. [Implementing Streaming AI Responses](Labs/09-Implementing-Streaming-AI-Responses.md)
-10. [Implementing Conversation History](Labs/10-Implementing-Conversation-History.md)
-11. [Implementing Structured AI Responses](Labs/11-Implementing-Structured-AI-Responses.md)
-12. [Implementing Function Calling in .NET](Labs/12-Implementing-Function-Calling-In-DotNet.md)
-13. [Implementing AI Provider Switching](Labs/13-Implementing-AI-Provider-Switching.md)
-14. [Implementing Retry, Timeout and Fallback](Labs/14-Implementing-Retry-Timeout-And-Fallback.md)
-15. [Monitoring Token Consumption and AI Costs](Labs/15-Monitoring-Token-Consumption-And-AI-Costs.md)
+| Lab | The question it answers | What you compare |
+|---|---|---|
+| 1. [Creating Your First AI Application Using .NET](Labs/01-Creating-First-AI-Application-Using-DotNet.md) | What is the smallest AI application? | Without and with your own data |
+| 2. [Integrating OpenAI with ASP.NET Core](Labs/02-Integrating-OpenAI-With-ASPNETCore.md) | How do I offer AI in a web API? | Without and with dependency injection; good and bad input |
+| 3. [Integrating Azure OpenAI with .NET](Labs/03-Integrating-Azure-OpenAI-With-DotNet.md) | How do I configure Azure in .NET? | Hard-coded and layered settings |
+| 4. [Integrating Local LLMs Using Ollama](Labs/04-Integrating-Local-LLMs-Using-Ollama.md) | How do I use a local model from C#? | Two libraries; a small and a large context window |
+| 5. [Understanding Microsoft.Extensions.AI](Labs/05-Understanding-Microsoft-Extensions-AI.md) | Why a common interface? | A real and a fixed client; without and with a cache |
+| 6. [Implementing IChatClient](Labs/06-Implementing-IChatClient.md) | How do I write my own client? | Without and with a wrapper; the order of wrappers |
+| 7. [Implementing IEmbeddingGenerator](Labs/07-Implementing-IEmbeddingGenerator.md) | How do I create embeddings in .NET? | Single and batch; real and fake generator |
+| 8. [Creating a Provider-Independent AI Service](Labs/08-Creating-Provider-Independent-AI-Service.md) | How do I hide AI behind a service? | Prompts in each page and one service |
+| 9. [Implementing Streaming AI Responses](Labs/09-Implementing-Streaming-AI-Responses.md) | How do I show text while it is written? | Without and with streaming |
+| 10. [Implementing Conversation History](Labs/10-Implementing-Conversation-History.md) | How does a chat remember? | No history, all, the newest, a summary |
+| 11. [Implementing Structured AI Responses](Labs/11-Implementing-Structured-AI-Responses.md) | How do I get C# objects? | Text patterns and typed responses |
+| 12. [Implementing Function Calling in .NET](Labs/12-Implementing-Function-Calling-In-DotNet.md) | How does .NET call my methods? | Without and with automatic invocation; approval yes and no |
+| 13. [Implementing AI Provider Switching](Labs/13-Implementing-AI-Provider-Switching.md) | How do I change the provider? | By configuration, by key, by rule |
+| 14. [Implementing Retry, Timeout and Fallback](Labs/14-Implementing-Retry-Timeout-And-Fallback.md) | What if a call fails? | Without protection, retry, timeout, fallback |
+| 15. [Monitoring Token Consumption and AI Costs](Labs/15-Monitoring-Token-Consumption-And-AI-Costs.md) | What does it cost? | Short and long prompts, models, monthly estimates |
 
-## Local HTTP ports
-
-| Lab | Port |
-| --- | --- |
-| 02 Hosted chat API | `5301` |
-| 03 Azure chat API | `5302` |
-| 04 Ollama chat API | `5303` |
-| 06 IChatClient API | `5305` |
-| 08 Order assistant API | `5307` |
-| 09 Streaming API | `5308` |
-| 10 Conversation API | `5309` |
-| 11 Structured API | `5310` |
-| 12 Function calling API | `5311` |
-| 13 Provider switching API | `5312` |
-
-Web APIs run with `dotnet run --urls http://localhost:<port>`. They use HTTP only.
-
-## Variations and corner cases
-
-Run each lab with the happy-path Northwind request, then repeat the extra cases in the execution and verification sections.
-
-| Lab | Variations | Corner cases |
-| --- | --- | --- |
-| 01 | `ORD-1001` and `ORD-1002` summaries from SQL Server | Unknown `ORD-9999`, empty prompt |
-| 02 | Hosted or Ollama chat for `ORD-1001` and `ORD-1002` | Empty prompt `400`, printed provider |
-| 03 | Two Azure or local questions | Empty prompt `400`, `--require-azure` without `AZURE_OPENAI_ENDPOINT` |
-| 04 | Local Ollama replies for two orders | Empty prompt `400` |
-| 05 | Abstraction names plus two order questions | Empty prompt rejected |
-| 06 | Summaries for `ORD-1001` and `ORD-1002` | Unknown `ORD-9999` returns `404` |
-| 07 | Embeddings for `SKU-TEA` and `SKU-MUG` | Empty text rejected |
-| 08 | Advice for `ORD-1001` and `ORD-1002` | Unknown `ORD-9999` returns `404` |
-| 09 | Two streamed packing notes | Empty prompt `400` |
-| 10 | Two conversation turns | Empty message `400`, unknown conversation `404` |
-| 11 | Structured JSON for `ORD-1001` and `ORD-1002` | Unknown `ORD-9999` returns `404` |
-| 12 | Function-calling totals for `ORD-1001` and `ORD-1002` | Unknown `ORD-9999` returns `404` |
-| 13 | Default provider and explicit Ollama | Unknown provider error, empty prompt `400` |
-| 14 | Hosted reply for `ORD-1001` | Invalid hosted key falls back to Ollama, empty prompt rejected |
-| 15 | Two calls with different prompt sizes | Missing usage prints `0` |
+Lab 02 is a web API on `http://localhost:5602`. All others are console programs.
 
 ## Recommended learning sequence
 
-Follow the labs in the order listed above. Provider labs come before the abstraction labs so you can see what `IChatClient` hides. Run each lab with the happy-path Northwind request, then repeat the corner cases in the verification section.
+Start with Labs 01 and 05. After them, choose any topic you need. Labs 06 and 08 are for readers who want to structure larger applications.

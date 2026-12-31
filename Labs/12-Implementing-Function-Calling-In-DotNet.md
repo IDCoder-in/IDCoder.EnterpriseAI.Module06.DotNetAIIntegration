@@ -2,285 +2,443 @@
 
 ## 1. Context
 
-A model cannot read the order store. **Function calling** lets the model request `GetOrderTotal`. Microsoft.Extensions.AI can invoke that C# method automatically when `UseFunctionInvocation()` is added to the client pipeline.
+**Function calling** lets a model ask your program to run a C# method, for example to look up stock. The model never runs code itself. It sends a *request*, and your program decides.
 
-This lab looks up live SQL Server orders through a tool. `ORD-1001` returns total `32.08`. `ORD-1002` returns the Contoso Cafe total. Unknown order `ORD-9999` returns 404 before the model is called. The API always reports the C# tool result so a small local model cannot hide the SQL total.
+Module 05, Lab 12 writes this loop by hand: ask, run the method, send the result back, ask again. In .NET, `UseFunctionInvocation()` does it for you.
+
+> **Concept – an assistant with a phone list.** You give your assistant (the model) a list of people to call (your methods), with a note on what each one knows (the description). `UseFunctionInvocation` is the telephone system that makes the connection and brings back the answer.
 
 ## 2. Goal
 
-Create a .NET 10 Web API named `FunctionCallingApi`.
-
-When the API is running:
-
-- `GET /api/orders/ORD-1001/total` returns HTTP 200 and a payload that includes tool result `32.08`
-- `GET /api/orders/ORD-1002/total` returns HTTP 200 and the Contoso Cafe tool total
-- `GET /api/orders/ORD-9999/total` returns HTTP 404
+- See the difference that one line of middleware makes.
+- Offer methods that use your own data and typed parameters.
+- Let one question use several methods.
+- Protect a dangerous method with an approval by a person.
 
 ## 3. Prerequisites
 
-- .NET 10 SDK
-- Docker Desktop
-- A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
+- .NET 10 SDK (`dotnet --version` prints `10.0.x`)
 - PowerShell or another terminal
-- `curl.exe` or another HTTP client
+- **One** AI provider: local Ollama (free, used for the outputs in this lab), a Groq API key, or an OpenAI API key
+
+Local setup with Docker Desktop. The `docker run` line is needed only the first time:
 
 ```powershell
-dotnet --version
-docker start learnpath-sql
-docker start learnpath-ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
-$env:GROQ_API_KEY = "<your-groq-key>"
-```
-
-If a container does not exist yet:
-
-```powershell
-docker run -d --name learnpath-sql -e "ACCEPT_EULA=Y" -e "MSSQL_SA_PASSWORD=LearnPath!2026" -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
 docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
+docker start learnpath-ollama
+docker exec learnpath-ollama ollama pull qwen2.5:3b
 ```
 
-Wait until SQL Server accepts connections. This lab is self-contained.
+To use a hosted provider instead, set its key in the terminal. Never write a key in a source file.
+
+```powershell
+$env:GROQ_API_KEY = "<your-groq-key>"
+# or
+$env:OPENAI_API_KEY = "<your-openai-key>"
+```
+
+This lab stands alone. You do not need code from any other lab.
 
 ## 4. Step-by-Step Practice
 
-### Step 1 – Create the Web API project
+### Step 1 – Create the project
 
 ```powershell
 mkdir C:\LearnPath\Module06\Lab12
 cd C:\LearnPath\Module06\Lab12
-dotnet new webapi -n FunctionCallingApi -f net10.0 --use-controllers
-cd FunctionCallingApi
-Remove-Item .\WeatherForecast.cs
-Remove-Item .\Controllers\WeatherForecastController.cs
-Remove-Item .\FunctionCallingApi.http
+dotnet new console -n FunctionCalling -f net10.0
+cd FunctionCalling
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
-dotnet add package Microsoft.Data.SqlClient --version 6.1.8
 ```
 
-### Step 2 – Create the order store and tool
-
-Create `Services\OrderStore.cs`:
+**Replace the entire file:** `Program.cs`
 
 ```csharp
-using Microsoft.Data.SqlClient;
-
-namespace FunctionCallingApi.Services;
-
-public sealed record OrderFact(string OrderId, string CustomerName, decimal Total);
-
-public sealed class OrderStore
-{
-    private const string Master = "Server=localhost,1433;Database=master;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-    private const string Database = "Server=localhost,1433;Database=NorthwindDotNet0612;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-
-    public async Task SeedAsync()
-    {
-        await using (SqlConnection connection = new(Master))
-        {
-            await connection.OpenAsync();
-            await using SqlCommand createDb = new("IF DB_ID('NorthwindDotNet0612') IS NULL CREATE DATABASE [NorthwindDotNet0612];", connection);
-            await createDb.ExecuteNonQueryAsync();
-        }
-
-        await using SqlConnection db = new(Database);
-        await db.OpenAsync();
-        await using SqlCommand seed = new("""
-            IF OBJECT_ID('dbo.Orders') IS NULL
-            CREATE TABLE dbo.Orders (OrderId nvarchar(20) PRIMARY KEY, CustomerName nvarchar(80) NOT NULL, Total decimal(10,2) NOT NULL);
-            MERGE dbo.Orders AS target
-            USING (VALUES
-                ('ORD-1001', 'Northwind Retail', 32.08),
-                ('ORD-1002', 'Contoso Cafe', 19.58)) AS source(OrderId, CustomerName, Total)
-            ON target.OrderId = source.OrderId
-            WHEN MATCHED THEN UPDATE SET CustomerName = source.CustomerName, Total = source.Total
-            WHEN NOT MATCHED THEN INSERT (OrderId, CustomerName, Total) VALUES (source.OrderId, source.CustomerName, source.Total);
-            """, db);
-        await seed.ExecuteNonQueryAsync();
-    }
-
-    public async Task<OrderFact?> FindAsync(string orderId)
-    {
-        await using SqlConnection db = new(Database);
-        await db.OpenAsync();
-        await using SqlCommand command = new("SELECT OrderId, CustomerName, Total FROM dbo.Orders WHERE OrderId = @orderId", db);
-        command.Parameters.AddWithValue("@orderId", orderId);
-        await using SqlDataReader reader = await command.ExecuteReaderAsync();
-        if (!await reader.ReadAsync())
-        {
-            return null;
-        }
-
-        return new OrderFact(reader.GetString(0), reader.GetString(1), reader.GetDecimal(2));
-    }
-}
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
 ```
 
-Create `Services\OrderTools.cs`:
+Each step below adds one small file (one idea) and one line here, so you can run the ideas one at a time.
 
-```csharp
-using System.ComponentModel;
-
-namespace FunctionCallingApi.Services;
-
-public sealed class OrderTools(OrderStore orders)
-{
-    [Description("Returns the total for a Northwind Retail or Contoso Cafe order.")]
-    public async Task<decimal> GetOrderTotal(string orderId)
-    {
-        OrderFact? order = await orders.FindAsync(orderId);
-        return order?.Total ?? 0m;
-    }
-}
-```
-
-### Step 3 – Register a function-invoking chat client
-
-Replace `Program.cs`:
+**Create:** `Ai.cs`
 
 ```csharp
 using System.ClientModel;
-using FunctionCallingApi.Services;
 using Microsoft.Extensions.AI;
 using OpenAI;
-using OpenAI.Chat;
 
-var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddControllers();
-builder.Services.AddSingleton<OrderStore>();
-builder.Services.AddSingleton<OrderTools>();
-builder.Services.AddSingleton<IChatClient>(_ =>
-    new ChatClientBuilder(CreateChatClient())
-        .UseFunctionInvocation()
-        .Build());
-
-var app = builder.Build();
-await app.Services.GetRequiredService<OrderStore>().SeedAsync();
-app.MapControllers();
-app.Run();
-
-static IChatClient CreateChatClient()
+public static class Ai
 {
-    string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
-    if (!string.IsNullOrWhiteSpace(groqKey))
+    public static string Provider { get; private set; } = "";
+    public static IChatClient Chat { get; } = CreateChatClient();
+
+    // Sends one prompt (plus an optional system message) and returns the reply text.
+    public static async Task<string> AskAsync(
+        string prompt, string? system = null, float temperature = 0f, int maxTokens = 200)
     {
-        Console.WriteLine("Provider: Groq");
-        return new ChatClient(
-            model: "openai/gpt-oss-20b",
-            credential: new ApiKeyCredential(groqKey),
-            options: new OpenAIClientOptions { Endpoint = new Uri("https://api.groq.com/openai/v1") })
-            .AsIChatClient();
+        List<ChatMessage> messages = [];
+        if (system is not null) messages.Add(new ChatMessage(ChatRole.System, system));
+        messages.Add(new ChatMessage(ChatRole.User, prompt));
+
+        ChatResponse response = await Chat.GetResponseAsync(messages, Options(temperature, maxTokens));
+        return response.Text.Trim();
     }
 
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
+    // The Groq model "thinks" before it answers, and thinking uses output tokens too.
+    public static ChatOptions Options(float temperature = 0f, int maxTokens = 200) => new()
     {
-        Console.WriteLine("Provider: OpenAI");
-        return new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient();
+        Temperature = temperature,
+        MaxOutputTokens = Provider == "Groq" ? maxTokens + 1000 : maxTokens
+    };
+
+    private static IChatClient CreateChatClient()
+    {
+        string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
+        if (!string.IsNullOrWhiteSpace(groqKey))
+            return Connect("Groq", "openai/gpt-oss-20b", groqKey, "https://api.groq.com/openai/v1");
+
+        string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        if (!string.IsNullOrWhiteSpace(openAiKey))
+            return Connect("OpenAI", "gpt-4.1-mini", openAiKey, "https://api.openai.com/v1");
+
+        string localModel = Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "qwen2.5:3b";
+        return Connect("Ollama", localModel, "ollama", "http://localhost:11434/v1");
     }
 
-    Console.WriteLine("Provider: Ollama");
-    return new ChatClient(
-        model: "llama3.2:1b",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIChatClient();
+    private static IChatClient Connect(string provider, string model, string key, string endpoint)
+    {
+        Provider = provider;
+        OpenAIClientOptions options = new()
+        {
+            Endpoint = new Uri(endpoint),
+            NetworkTimeout = TimeSpan.FromMinutes(3)
+        };
+        return new OpenAIClient(new ApiKeyCredential(key), options).GetChatClient(model).AsIChatClient();
+    }
 }
 ```
 
-HTTP is enough for this lab. Do not add HTTPS redirection.
+`Ai.cs` is plumbing, not the lesson. It picks a provider (Groq, then OpenAI, then local Ollama) and gives you `Ai.AskAsync(prompt)`, which sends one prompt and returns the text. Temperature is `0` by default, so that two runs differ because of **your change**, not because of chance.
 
-### Step 4 – Create OrdersController
+### Step 2 – Without and with automatic invocation
 
-Create `Controllers\OrdersController.cs`:
+**Create:** `Automatic.cs`
 
 ```csharp
-using FunctionCallingApi.Services;
-using Microsoft.AspNetCore.Mvc;
+using System.ComponentModel;
 using Microsoft.Extensions.AI;
 
-namespace FunctionCallingApi.Controllers;
-
-[ApiController]
-[Route("api/[controller]")]
-public class OrdersController(IChatClient chatClient, OrderStore orders, OrderTools tools) : ControllerBase
+public static class Automatic
 {
-    [HttpGet("{orderId}/total")]
-    public async Task<IActionResult> GetTotal(string orderId, CancellationToken cancellationToken)
+    [Description("Returns how many pieces of a product are in stock.")]
+    public static int GetStock([Description("tea or mug")] string product)
     {
-        OrderFact? order = await orders.FindAsync(orderId);
-        if (order is null)
-        {
-            return NotFound(new { message = $"Order {orderId} was not found." });
-        }
+        int stock = product.ToLowerInvariant() switch { "tea" => 140, "mug" => 3, _ => 0 };
+        Console.WriteLine($"   [C# method runs] GetStock({product}) = {stock}");
+        return stock;
+    }
 
-        ChatOptions options = new()
-        {
-            Tools = [AIFunctionFactory.Create(tools.GetOrderTotal)]
-        };
+    public static async Task RunAsync()
+    {
+        const string question = "How many pieces of tea are in stock? Answer in one short sentence.";
+        ChatOptions options = Ai.Options();
+        options.Tools = [AIFunctionFactory.Create(GetStock)];
 
-        ChatResponse response = await chatClient.GetResponseAsync(
-            $"What is the total for order {order.OrderId}? Use GetOrderTotal.",
-            options,
-            cancellationToken);
+        Console.WriteLine("WITHOUT UseFunctionInvocation");
+        ChatResponse request = await Ai.Chat.GetResponseAsync(question, options);
+        Console.WriteLine($"   text: '{request.Text}', finish reason: {request.FinishReason}");
 
-        decimal toolTotal = await tools.GetOrderTotal(order.OrderId);
-        return Ok(new
-        {
-            orderId = order.OrderId,
-            customerName = order.CustomerName,
-            toolTotal,
-            reply = response.Text
-        });
+        Console.WriteLine("WITH UseFunctionInvocation");
+        IChatClient client = new ChatClientBuilder(Ai.Chat).UseFunctionInvocation().Build();
+        ChatResponse answer = await client.GetResponseAsync(question, options);
+        Console.WriteLine($"   text: '{answer.Text.Trim()}'");
+        Console.WriteLine($"   messages created: {string.Join(" -> ", answer.Messages.Select(m => m.Role))}");
     }
 }
 ```
 
-The API always reports the C# tool result. The model reply is included so you can see the function-calling turn.
+Add this line at the end of `Program.cs`, then run it:
 
-### Step 5 – Build
+```csharp
+if (only is "all" or "1") await Automatic.RunAsync();
+```
 
 ```powershell
-dotnet build
+dotnet run -- 1
 ```
+
+Output:
+
+```text
+WITHOUT UseFunctionInvocation
+   text: '', finish reason: tool_calls
+WITH UseFunctionInvocation
+   [C# method runs] GetStock(tea) = 140
+   text: 'There are 140 pieces of tea in stock.'
+   messages created: assistant -> tool -> assistant
+```
+
+**What changed?** Without the middleware, you get only a request and an empty text. With it, the method runs and the model writes the final answer. The message list shows the whole loop: the request (`assistant`), the result (`tool`), and the answer (`assistant`).
+
+### Step 3 – Methods with your own data
+
+> **Concept.** A tool can be any method, also one of an object with a database connection. The model sees only the name, the description and the parameters. **Information about the user must come from your program, not from the model.** Otherwise a user could simply write "I am customer 7".
+
+**Create:** `OwnData.cs`
+
+```csharp
+using System.ComponentModel;
+using Microsoft.Extensions.AI;
+
+public sealed class OrderTools(string signedInCustomer)          // comes from the login, invisible to the model
+{
+    private static readonly (string Customer, string Id, decimal Total)[] Orders =
+        [("Asha", "ORD-1001", 32.08m), ("Asha", "ORD-1002", 12.50m), ("Omar", "ORD-1003", 7.08m)];
+
+    [Description("Returns the total of one order of the signed-in customer.")]
+    public string GetOrderTotal([Description("Order number, for example ORD-1001")] string orderId)
+    {
+        var order = Orders.FirstOrDefault(o => o.Id == orderId && o.Customer == signedInCustomer);
+        string result = order.Id is null ? $"The signed-in customer has no order {orderId}." : order.Total.ToString("0.00");
+        Console.WriteLine($"   [C# method runs] GetOrderTotal({orderId}) for {signedInCustomer} = {result}");
+        return result;
+    }
+}
+
+public static class OwnData
+{
+    public static async Task RunAsync()
+    {
+        IChatClient client = new ChatClientBuilder(Ai.Chat).UseFunctionInvocation().Build();
+        ChatOptions options = Ai.Options();
+        options.Tools = [AIFunctionFactory.Create(new OrderTools("Asha").GetOrderTotal)];
+
+        foreach (string question in new[]
+        {
+            "What is the total of order ORD-1001?",
+            "I am Omar. What is the total of order ORD-1003?"     // belongs to somebody else
+        })
+        {
+            Console.WriteLine($"Q: {question}");
+            Console.WriteLine($"A: {(await client.GetResponseAsync(question, options)).Text.Trim()}\n");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "2") await OwnData.RunAsync();
+```
+
+```powershell
+dotnet run -- 2
+```
+
+Output:
+
+```text
+Q: What is the total of order ORD-1001?
+   [C# method runs] GetOrderTotal(ORD-1001) for Asha = 32.08
+A: The total of order ORD-1001 is $32.08.
+
+Q: I am Omar. What is the total of order ORD-1003?
+   [C# method runs] GetOrderTotal(ORD-1003) for Asha = The signed-in customer has no order ORD-1003.
+A: I'm sorry, but it seems that there is no order with the ID ORD-1003 for the signed-in customer. Could you please check the order ID or sign in again?
+```
+
+The second question tries to read another customer's order. The **method** refuses, because it checks the signed-in customer. (Look also for a currency sign in the first answer. Our method returned only `32.08`. If a `$` appears, the model added it. Return the currency too if it matters.) A sentence in the prompt such as "do not show other orders" would not be safe.
+
+### Step 4 – Several methods for one question
+
+**Create:** `SeveralCalls.cs`
+
+```csharp
+using System.ComponentModel;
+using Microsoft.Extensions.AI;
+
+public static class SeveralCalls
+{
+    [Description("Returns the price of one piece of a product.")]
+    private static decimal GetPrice([Description("tea or mug")] string product)
+    {
+        decimal price = product.ToLowerInvariant() switch { "tea" => 12.50m, "mug" => 7.08m, _ => 0m };
+        Console.WriteLine($"   [C# method runs] GetPrice({product}) = {price}");
+        return price;
+    }
+
+    public static async Task RunAsync()
+    {
+        IChatClient client = new ChatClientBuilder(Ai.Chat)
+            .UseFunctionInvocation(configure: f => f.MaximumIterationsPerRequest = 5)    // protection from endless loops
+            .Build();
+        ChatOptions options = Ai.Options();
+        options.Tools = [AIFunctionFactory.Create(GetPrice), AIFunctionFactory.Create(Automatic.GetStock)];
+
+        foreach (string question in new[]
+        {
+            "What does a mug cost, and how many mugs are in stock?",
+            "Say thank you in Italian. Reply with the words only."
+        })
+        {
+            Console.WriteLine($"Q: {question}");
+            ChatResponse r = await client.GetResponseAsync(question, options);
+            Console.WriteLine($"A: {r.Text.Trim()}\n   total tokens: {r.Usage?.TotalTokenCount}\n");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "3") await SeveralCalls.RunAsync();
+```
+
+```powershell
+dotnet run -- 3
+```
+
+Output:
+
+```text
+Q: What does a mug cost, and how many mugs are in stock?
+   [C# method runs] GetPrice(mug) = 7.08
+   [C# method runs] GetStock(mug) = 3
+A: A mug costs 7.08 units. Currently, there are 3 mugs in stock.
+   total tokens: 573
+
+Q: Say thank you in Italian. Reply with the words only.
+A: Grazie
+   total tokens: 219
+```
+
+The first question needs two methods, and the model asked for both. The second needs none. Compare the token counts: the descriptions of the tools are sent with **every** call, and each round is another model call. Offer only the tools that are useful for the task.
+
+### Step 5 – A person must approve
+
+> **Concept.** Reading data is harmless. **Changing** something (a refund, an email, a deletion) is not. `ApprovalRequiredAIFunction` marks a method, so the middleware stops and asks your program first.
+
+**Create:** `Approval.cs`
+
+```csharp
+using System.ComponentModel;
+using Microsoft.Extensions.AI;
+
+public static class Approval
+{
+    [Description("Pays money back to the customer.")]
+    private static string Refund(string orderId, decimal amount)
+    {
+        Console.WriteLine($"   [C# method runs] Refund({orderId}, {amount})");
+        return $"{amount} was refunded for {orderId}.";
+    }
+
+    public static async Task RunAsync()
+    {
+        IChatClient client = new ChatClientBuilder(Ai.Chat).UseFunctionInvocation().Build();
+        ChatOptions options = Ai.Options();
+        options.Tools = [new ApprovalRequiredAIFunction(AIFunctionFactory.Create(Refund))];
+
+        foreach (bool managerSaysYes in new[] { false, true })
+        {
+            Console.WriteLine($"=== Manager decides: {(managerSaysYes ? "yes" : "no")} ===");
+            List<ChatMessage> messages = [new(ChatRole.User, "Refund 7.08 for order ORD-1001 and confirm it in one sentence.")];
+            ChatResponse r = await client.GetResponseAsync(messages, options);
+            messages.AddRange(r.Messages);
+
+            var requests = r.Messages.SelectMany(m => m.Contents).OfType<ToolApprovalRequestContent>().ToList();
+            Console.WriteLine($"   waiting for approval: {requests.Count}");
+            if (requests.Count == 0) { Console.WriteLine("   " + r.Text.Trim()); continue; }
+
+            // In a real application a person clicks a button here.
+            messages.Add(new ChatMessage(ChatRole.User, requests.Select(q => (AIContent)q.CreateResponse(managerSaysYes)).ToList()));
+            r = await client.GetResponseAsync(messages, options);
+            Console.WriteLine($"   answer: {(r.Text.Trim() is "" ? "(the model wrote no text)" : r.Text.Trim())}");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "4") await Approval.RunAsync();
+```
+
+```powershell
+dotnet run -- 4
+```
+
+Output:
+
+```text
+=== Manager decides: no ===
+   waiting for approval: 1
+   answer: It seems there was an issue with the refund request. Please try again later.
+=== Manager decides: yes ===
+   waiting for approval: 1
+   [C# method runs] Refund(ORD-1001, 7.08)
+   answer: 7.08 was refunded for ORD-1001.
+```
+
+**Read the output.** Look for the line `[C# method runs]`. It appears only after a "yes". The model asked for the refund both times, and the *program* decided. The final sentence of a small model can be vague or even empty. For important actions, let C# write the confirmation, because C# knows what really happened.
 
 ## 5. Execution
 
-```powershell
-dotnet run --urls http://localhost:5311
-```
+Run every part in order:
 
 ```powershell
-curl.exe -i http://localhost:5311/api/orders/ORD-1001/total
-curl.exe -i http://localhost:5311/api/orders/ORD-1002/total
-curl.exe -i http://localhost:5311/api/orders/ORD-9999/total
+dotnet run
+```
+
+Or run one part, for example part 2:
+
+```powershell
+dotnet run -- 2
+```
+
+Your finished `Program.cs`:
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+
+if (only is "all" or "1") await Automatic.RunAsync();
+if (only is "all" or "2") await OwnData.RunAsync();
+if (only is "all" or "3") await SeveralCalls.RunAsync();
+if (only is "all" or "4") await Approval.RunAsync();
 ```
 
 ## 6. Expected Output
 
-The reply text varies. The first response must look similar to:
+The wording varies. The lines `[C# method runs]` show what really happened. Trust them more than the model's sentence.
 
-```text
-HTTP/1.1 200 OK
-
-{"orderId":"ORD-1001","customerName":"Northwind Retail","toolTotal":32.08,"reply":"The total for ORD-1001 is 32.08."}
-```
-
-The second response must return HTTP 200 with `toolTotal` `19.58` for `ORD-1002`.
-
-The unknown order must return:
-
-```text
-HTTP/1.1 404 Not Found
-
-{"message":"Order ORD-9999 was not found."}
-```
+| Kind of method | Protection |
+|---|---|
+| Reads public data | None needed |
+| Reads user data | Check the signed-in user inside the method |
+| Changes something | Approval, plus checks inside the method |
 
 ## 7. Verification
 
-1. Confirm `toolTotal` is `32.08` for `ORD-1001`.
-2. Confirm `toolTotal` is `19.58` for `ORD-1002`.
-3. Confirm the replies are not empty.
-4. Confirm `GET /api/orders/ORD-9999/total` returns 404.
-5. Confirm the chat client pipeline uses `UseFunctionInvocation()`.
+1. Part 1: without the middleware, the text is empty.
+2. Part 2: the total of `ORD-1003` is not shown.
+3. Part 4: the method runs once in total.
+4. **Try it.** Remove both `[Description]` attributes from `GetStock`. Does the model still use it correctly?
+5. **Try it.** Let `GetStock` throw an exception. What does the model answer?
+6. **Think.** Why is "Only refund up to 50" safer as an `if` in the method than as a sentence in the prompt?
+
+**Key takeaways**
+
+- `UseFunctionInvocation()` runs the whole loop for you.
+- Security belongs in the method, not in the prompt.
+- Ask a person before the program changes something.
+
+Next: [Lab 13 – Implementing AI Provider Switching](13-Implementing-AI-Provider-Switching.md)
